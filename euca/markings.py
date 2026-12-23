@@ -6,13 +6,19 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from .calibration import Viewport
 
-# Work on a fixed-size strip. At 16:9 the scan spans rows 208..334 of a 960-pixel view.
-def peaks(frame, faint=False):
+
+def _strip(frame, interpolation=cv2.INTER_LINEAR, view=Viewport()):
+    """Rectify only the small working band. Keep the detector and overlay in game pixels."""
     h, w = frame.shape[:2]
-    x1, x2 = int(0.275 * w), int(0.795 * w)
-    y1, y2 = int(0.375 * h), int(0.615 * h)
-    small = cv2.resize(frame[y1:y2, x1:x2], (500, 130), interpolation=cv2.INTER_LINEAR)
+    x1, x2 = int(view.x(.275) * w), int(view.x(.795) * w)
+    y1, y2 = int(view.y(.375) * h), int(view.y(.615) * h)
+    return cv2.resize(frame[y1:y2, x1:x2], (500, 130), interpolation=interpolation)
+
+
+def peaks(frame, faint=False, *, wide=False, view=Viewport()):
+    small = _strip(frame, view=view)
     gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     a = cv2.GaussianBlur(gray, (3, 3), 0.62)
     # a narrow bright ridge, with darker pavement on both sides
@@ -28,15 +34,18 @@ def peaks(frame, faint=False):
     good = (
         (stats[:, 3] >= 5)
         & (stats[:, 4] >= (9 if faint else 13))
-        & (stats[:, 2] < 2 * stats[:, 3] + 6)
+        & (stats[:, 2] < (4.6 if wide else 2) * stats[:, 3] + 6)
         & (stats[:, 4] < stats[:, 3] * 14)
     )
     good[0] = False
     keep = good[labels]
     if faint:
         # Door frames and guard rails can occupy most of the vote budget.
-        keep[:, :43] = False
-        keep[:, 445:] = False
+        # The SR pass can also verify steep outer stripes against a
+        # pair of dashes. Keep the normal road-observation mask unchanged.
+        start, end = (18, 466) if wide else (43, 445)
+        keep[:, :start] = False
+        keep[:, end:] = False
     y, x = np.nonzero(keep)
     if len(y) > (7400 if faint else 5500) or not len(y):
         return np.empty((0, 3))
@@ -178,16 +187,53 @@ class Paint:
     dashed: tuple[bool, bool]
     support: int
     neighbours: tuple[bool, bool]
+    view: Viewport = Viewport()
 
     def at(self, y):
         """Return both painted boundaries at a normalized image row."""
-        t = ((np.asarray(y) - Y0) / YPIX - 88) / 66.0
+        t = ((self.view.row(np.asarray(y)) - Y0) / YPIX - 88) / 66.0
         a, b, c, d, e = self.coeff
-        return X0 + XPIX * (a + b * t + c * t * t), X0 + XPIX * (d + e * t + c * t * t)
+        return (self.view.x(X0 + XPIX * (a + b * t + c * t * t)),
+                self.view.x(X0 + XPIX * (d + e * t + c * t * t)))
+
+    def agrees(self, other, tolerance=0.35):
+        """Compare edge positions rather than poorly conditioned dash coefficients."""
+        if self.view != other.view:
+            return False
+        rows = self.view.y(np.array([0.485, 0.55]))
+        left, right = self.at(rows)
+        lo, hi = other.at(rows)
+        width = np.maximum(right - left, 0.065)
+        return (np.all(abs((hi - lo) - (right - left)) < 0.28 * width)
+                and np.all(np.maximum(abs(lo - left), abs(hi - right)) < tolerance * width))
+
+    def vanishing_point(self, surface=None):
+        """Manual calibration suggestion only. Extrapolate a well-supported straight pair."""
+        a, b, bend, d, e = self.coeff
+        long_pair = self.support >= 30 and self.bottom - self.top >= 45
+        # Two short dashes alone cannot determine camera pitch. Require
+        # both adjacent stripes and an independent pair of paved verges.
+        highway = surface is not None and all(self.neighbours) and all(self.dashed) and self.support >= 14
+        if not ((long_pair or highway) and abs(bend) <= 3 and b < -8 and e > 8 and e - b > 50):
+            return None
+        # Both boundaries share the quadratic term. Their width cancels at t.
+        t = (a - d) / (e - b)
+        horizon = self.view.y(Y0 + YPIX * (88 + 66 * t))
+        center = self.view.x(X0 + XPIX * (a + b * t + bend * t * t))
+        if surface is not None:
+            y, x = surface.vanishing
+            if abs(horizon - y) > 0.012 or abs(center - x) > 0.014:
+                return None
+            if not long_pair:
+                horizon, center = y, x
+        if .28 <= horizon <= .52 and .44 <= center <= .56 and abs(horizon-self.view.horizon) <= .065:
+            return round(float(horizon), 3), round(float(center), 3)
+        return None
 
     @property
     def bounds(self):
-        return max(0.378, Y0 + (self.top - 7) * YPIX), min(0.622, Y0 + (self.bottom + 15) * YPIX)
+        return (self.view.y(max(0.378, Y0 + (self.top - 7) * YPIX)),
+                self.view.y(min(0.622, Y0 + (self.bottom + 15) * YPIX)))
 
     def relative(self, u, v):
         """Lateral position in lane widths from the left line, allowing short extrapolation."""
@@ -208,10 +254,13 @@ class Paint:
 
     def metric(self, cam):
         """Back project at the assumed lane width, including the measured heading and bend."""
-        lo, hi = self.bounds
-        y = np.linspace(hi, lo, 42)
+        # The preview extends a few rows for legibility. Do not count those
+        # pixels as overlap when matching against the map or the model.
+        y = self.view.y(Y0 + YPIX * np.linspace(self.bottom, self.top, 80))
         left, right = self.at(y)
-        scale = LANE_WIDTH / np.maximum(right - left, 0.02)
+        usable = right - left >= 0.015
+        left, right = left[usable], right[usable]
+        scale = LANE_WIDTH / (right - left)
         depth = cam.focal(1) * scale
         mid = ((left + right) * 0.5 - cam.center) * scale - cam.offset
         return depth, mid
@@ -228,7 +277,12 @@ class Paint:
 def _broken(y):
     ys = np.unique(y)
     gaps = np.diff(ys)
-    return bool(len(ys) >= 16 and np.any((gaps >= 6) & (gaps <= 46) & (ys[:-1] > 18)))
+    if len(ys) < 16 or len(ys) > .88 * (ys[-1] - ys[0] + 1):
+        return False
+    # A lone pixel on the far side of glare does not make a dashed stripe.
+    side = np.arange(1, len(ys))
+    return bool(np.any((gaps >= 7) & (gaps <= 46) & (ys[:-1] > 18)
+                       & (side >= 4) & (len(ys) - side >= 4)))
 
 
 def _refine_pair(p, coeff):
@@ -271,9 +325,93 @@ def _neighbours(p, coeff):
     return tuple(found)
 
 
-def detect_paint(frame, *, faint=False):
-    p = peaks(frame, faint)
+def _guided_seed(points, lateral):
+    """Recover steep bends with measured points in two separate map-gated bands."""
+    fits = []
+    for side in (lateral < 0, lateral > 0):
+        x, y, weight = points[side].T
+        if len(y) < 16 or np.ptp(y) < 24:
+            return None
+        slope, base = np.polyfit(y - 88, x, 1, w=weight)
+        keep = abs(x - base - slope * (y-88)) < 9
+        if keep.sum() < 14 or np.ptp(y[keep]) < 22:
+            return None
+        fits.append(np.polyfit(y[keep] - 88, x[keep], 1, w=weight[keep]))
+    (b, a), (e, d) = fits
+    return a, d, b, e
+
+
+def _short_pair(points, lateral, view, camera):
+    """Fit staggered dashes on the current frame, using a shared perspective width."""
+    x, y, power = points.T
+    right = lateral > 0
+    if min(right.sum(), (~right).sum()) < 7 or len(y) < 25:
+        return None
+    t = (y - 88) / 66
+    horizon = (Y0 + 88 * YPIX - view.row(camera.horizon)) / (66 * YPIX)
+    # Fit the centre and width to measured pixels. Weight the sides equally
+    # so a long road edge cannot drown out a short dash on the other side.
+    design = np.column_stack((np.ones(len(y)), t, t*t, (t+horizon) * np.where(right, 1., -1.)))
+    weight = power**5 * np.where(right, 1 / right.sum(), 1 / (~right).sum())
+    for radius in (9, 5, 3.5):
+        cov = design.T * weight
+        a, b, c, d = np.linalg.solve(cov @ design + np.diag([1e-7, 1e-6, .012, 1e-6]), cov @ x)
+        error = abs(x - design @ [a, b, c, d])
+        weight /= 1 + (error / radius)**2
+    half = d * horizon
+    if not 45 < half < 89 or abs(c) > 27 or not .9 < 2*d/66 < 2.2:
+        return None
+    support = []
+    for side in (~right, right):
+        rows = np.unique(y[side & (error < 3.4)])
+        if len(rows) < 7 or len(rows) < .38 * len(np.unique(y[side])):
+            return None
+        runs = np.split(rows, np.flatnonzero(np.diff(rows) > 2) + 1)
+        if max(map(len, runs)) < 7:
+            return None
+        support.append(rows)
+    weak, strong = sorted(support, key=len)
+    if len(strong) < 15 or np.ptp(strong) < 14:
+        return None
+    top = max(r[0] for r in support)
+    bottom = min(r[-1] for r in support)
+    if bottom - top < 6 and top - bottom < 25 and weak[0] < strong[0]:
+        top, bottom = weak[0], weak[-1]
+    if top > 85 or bottom < 52 or bottom - top < 6:
+        return None
+    coeff = np.array([a-half, b-d, c, a+half, b+d])
+    return Paint(coeff, float(top), float(bottom), tuple(_broken(r) for r in support),
+                 len(weak), (False, False), view)
+
+
+def detect_paint(frame, *, faint=False, view=Viewport(), guide=None):
+    h, w = frame.shape[:2]
+    if not .9 < w/h < 3.6:
+        return None
+    p = peaks(frame, faint, view=view)
+    if guide is None or not len(p):
+        return _fit_paint(p, faint, view)
+    # A guide can discard a candidate pixel but can never supply one.
+    camera, center, lane_width = guide
+    u = view.x(X0 + XPIX * p[:, 0])
+    v = view.y(Y0 + YPIX * p[:, 1])
+    depth = camera.focal(1) * camera.height * w/h / np.maximum(.01, v-camera.horizon)
+    right = (u - camera.center) * depth / camera.focal(1) - camera.offset
+    lateral = right - np.interp(depth - 5., np.arange(len(center)), center)
+    error = abs(abs(lateral) - lane_width*.5)
+    valid = (depth >= 5) & (depth <= 4+len(center))
+    keep = valid & (error < .72)
+    pair = _fit_paint(p[keep], faint, view, lateral[keep])
+    if pair is not None:
+        return pair
+    keep = valid & (depth <= 30) & (error < .55) & (p[:, 2] >= .56)
+    return _short_pair(p[keep], lateral[keep], view, camera)
+
+
+def _fit_paint(p, faint, view, lateral=None):
     seed = seeds(p, faint)
+    if not seed and lateral is not None and len(p):
+        seed = _guided_seed(p, lateral)
     if not seed:
         return None
     result = solve(p, seed)
@@ -283,8 +421,6 @@ def detect_paint(frame, *, faint=False):
     a, b, c, d, e = coeff
     # Reject a pair of posts or a railing which doesn't converge toward the road.
     if not -51 < 88 - (d - a) * 66 / (e - b) < 29 or not 90 < d - a < 179:
-        return None
-    if not 0.9 < frame.shape[1] / frame.shape[0] < 3.6:
         return None
     if top > 85 or bottom < 61 or top > bottom - 9:
         return None
@@ -304,4 +440,162 @@ def detect_paint(frame, *, faint=False):
         (_broken(p[i, 1]), _broken(p[j, 1])),
         int(min(i.sum(), j.sum())),
         _neighbours(p, coeff),
+        view,
     )
+
+
+def dash_scores(paint, boxes, *, fragments=True):
+    """Associate this frame's dash detections with left/right and adjacent stripes."""
+    scores = [0.0] * 4
+    for b in boxes:
+        if b.label != 9 or b.mirror or b.score < 0.40 or (fragments and b.h > 0.085):
+            continue
+        v = b.y + b.h * 0.5
+        if paint.bounds[0] - 0.012 <= v <= paint.bounds[1] + 0.025:
+            position = paint.relative(b.cx, v)
+            if position is not None and -1.1 < position < 2.1:
+                index = round(position)
+                if abs(position - index) < 0.10:
+                    scores[index + 1] = max(scores[index + 1], b.score)
+    return scores
+
+
+def sparse_paint(frame, boxes, cam, previous=None, *, view=Viewport()):
+    """Display-only recovery of short dashes. Require independent detector support."""
+    if not any(b.label == 9 and b.score >= 0.40 and not b.mirror for b in boxes):
+        return None
+    x, y, strength = peaks(frame, faint=True, wide=True, view=view).T
+    use = (y >= 50) & (strength >= 0.22)
+    x, y = x[use], y[use]
+    if len(x) < 26:
+        return None
+    mask = np.zeros((130, 500), np.uint8)
+    pixels = y.astype(int), x.round().astype(int)
+    mask[pixels] = 1
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(cv2.dilate(mask, np.ones((1, 5), np.uint8)))
+    groups = np.flatnonzero(stats[1:, 3] >= 9) + 1
+    if not 2 <= len(groups) <= 12:
+        return None
+    segments = []
+    for group in groups:
+        hits = labels[pixels] == group
+        rows, cols = y[hits], x[hits]
+        if len(rows) > 1.25 * (np.ptp(rows) + 1):
+            continue
+        slope, base = np.polyfit(rows - 88, cols, 1)
+        if abs(slope) <= 4.4 and np.std(cols - slope * (rows - 88)) < 1.2:
+            segments.append((base, slope, rows.min(), rows.max()))
+    segments.sort()
+    candidates = []
+    for i, (a, b, top_a, end_a) in enumerate(segments[:-1]):
+        d, e, top_b, end_b = segments[i + 1]
+        width, spread = d - a, e - b
+        top, bottom = max(top_a, top_b), min(end_a, end_b)
+        center = (view.column(cam.center) - X0) / XPIX + cam.offset * width / LANE_WIDTH
+        if not (90 < width < 179 and a < center < d and bottom - top >= 7
+                and 0.85 < spread < 2.3 and abs(88 - width / spread) < 35):
+            continue
+
+        # A third stripe must independently match both spacing and convergence.
+        def neighbour(index, x0, slope):
+            if not 0 <= index < len(segments):
+                return False
+            x, m, start, end = segments[index]
+            return bool(abs(x - x0) < 12 and abs(m - slope) < 0.30
+                        and min(end, bottom) - max(start, top) >= 7 and end - start >= 19)
+
+        outer = neighbour(i - 1, a - width, b - spread), neighbour(i + 2, d + width, e + spread)
+        coeff = np.array([a, b * 66, 0.0, d, e * 66])
+        paint = Paint(coeff, top, bottom, (False, False), int(bottom - top + 1), outer, view)
+        scores = dash_scores(paint, boxes)
+        aligned = previous is not None and previous.agrees(paint, tolerance=0.07)
+        # A pair alone needs two clear, separate dash detections. With a
+        # third measured stripe one matching box is sufficient.
+        pair = min(scores[1:3]) >= 0.60 or (
+            aligned and min(scores[1:3]) >= 0.45 and max(scores[1:3]) >= 0.75
+        )
+        third = any(outer) and (max(scores) >= 0.50 or (
+            aligned and max(dash_scores(paint, boxes, fragments=False)) >= 0.40
+        ))
+        if (bottom - top >= 12 and pair) or third:
+            dashed = tuple(v >= 0.50 for v in scores[1:3])
+            candidates.append(Paint(coeff, top, bottom, dashed, paint.support, outer, view))
+    return candidates[0] if len(candidates) == 1 else None
+
+
+@dataclass(frozen=True)
+class Surface:
+    """Estimated paved area in metres, independent of individual lane markings."""
+
+    center: float
+    slope: float
+    width: float
+    extent: float
+    vanishing: tuple[float, float]
+
+
+def pavement(frame, paint, cam):
+    """Find a continuous pair of contrasting paved shoulders. This never extends a lane."""
+    if not any(paint.neighbours) or abs(paint.coeff[2]) > 12:
+        return None
+    view = paint.view
+    strip = _strip(frame, cv2.INTER_AREA, view)
+    rows = np.arange(24, 100)
+    plane = cv2.cvtColor(cv2.blur(strip, (3, 1)), cv2.COLOR_BGR2YCrCb)[rows].astype(np.int16)
+    left, right = (view.column(a) for a in paint.at(view.y(Y0 + rows * YPIX)))
+    span = (right - left) / XPIX
+    center = ((left + right) * 0.5 - X0) / XPIX
+    offset = (np.arange(18, 482) - center[:, None]) / np.maximum(span[:, None], 1)
+    light, red, blue = plane.transpose(2, 0, 1)
+    neutral = (light >= 45) & (abs(red - 128) < 8) & (abs(blue - 128) < 8)
+    edges = []
+    # Compare pixels four columns to either side. Neutral pavement must
+    # end at a darker, coloured verge. A white line or shadow alone fails.
+    for side, adjacent in zip((-1, 1), paint.neighbours, strict=True):
+        inner, outer = slice(14, -22), slice(22, -14)
+        if side < 0:
+            inner, outer = outer, inner
+        brightness = light[:, inner] - light[:, outer]
+        chroma = blue[:, inner] - blue[:, outer]
+        pos = side * offset
+        valid = ((pos > (1.02 if adjacent else 0.40)) & (pos < 2.62)
+                 & (brightness >= 13) & (chroma >= 5) & neutral[:, inner] & (blue[:, outer] < 124))
+        score = np.where(valid, np.minimum(brightness, 45) + 2 * chroma, 0)
+        edges.append(np.where(np.any(valid, axis=1), score.argmax(axis=1) + 18, 0))
+
+    a, b = edges
+    good = (a > 0) & (b > 0) & (span > 15)
+    if good.sum() < 24:
+        return None
+    pair = np.column_stack((a, b))
+    ratios = (pair - center[:, None]) / np.maximum(span[:, None], 1)
+    # Check that both edges converge with the paint at the same scale.
+    median = np.median(ratios[good], axis=0)
+    good &= np.all(abs(ratios - median) < 0.32, axis=1)
+    if good.sum() < 24:
+        return None
+    for _ in range(2):
+        y = rows[good]
+        slope, base = np.polyfit(y, pair[good], 1)
+        fit = rows[:, None] * slope + base
+        good &= np.all(abs(fit - pair) < 5.0, axis=1)
+        if good.sum() < 24:
+            return None
+    y = rows[good]
+    if np.max(np.diff(y)) > 6 or y[-1] < 61 or not (slope[0] < -0.4 and slope[1] > 0.4):
+        return None
+    # Width is measured in units of the fitted lane. A verge is not
+    # evidence of a particular number of lanes.
+    width = LANE_WIDTH * np.median((b[good] - a[good]) / span[good])
+    spread = slope[1] - slope[0]
+    horizon = (base[0] - base[1]) / spread
+    vanish = view.x(X0 + XPIX * (base[0] + horizon * slope[0]))
+    far_width = (y[0] - horizon) * spread * XPIX / view.zoom
+    if far_width < 0.025 or not 0.29 <= Y0 + horizon * YPIX <= 0.45:
+        return None
+    heading = (vanish - cam.center) / cam.focal(1)
+    center = width * slope.mean() / spread - cam.offset
+    if abs(heading) > 0.20 or abs(center) + 0.75 > width * 0.5:
+        return None
+    return Surface(center, heading, width, cam.focal(1) * width / far_width,
+                   (view.y(Y0 + horizon * YPIX), vanish))

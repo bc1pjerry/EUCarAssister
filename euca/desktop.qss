@@ -7,7 +7,7 @@ QWidget#root, QDialog, QMessageBox { background: #0b1119; }
 QWidget#strip { background: #141c26; border-radius: 11px; }
 QLabel { background: transparent; }
 QLabel#brand {
-    font: 650 22px "Segoe UI";
+    font-size: 22px; font-weight: 650;
     color: #f1f7fc;
 }
 QLabel#title { font-size: 16px; font-weight: 600; color: #f1f7fc; }
@@ -28,6 +28,8 @@ QPushButton:pressed { background: #2f4553; }
 QPushButton#primary { background: #4be5c0; color: #062d27; border: 1px solid #4be5c0; font-weight: 600; }
 QPushButton#primary:hover { background: #87f6d9; }
 QPushButton#primary:pressed { background: #30c7a4; }
+QPushButton#active, QPushButton:checked { color: #4be5c0; border-color: #22685a; background: #11332f; }
+QPushButton#active:hover, QPushButton:checked:hover { background: #19453e; }
 QPushButton#stop { color: #ff9a99; border-color: #653842; background: #321e28; }
 QPushButton#stop:hover { background: #512734; }
 QPushButton#flat { color: #a7bed2; padding: 0 5px; border: 0; background: transparent; }
@@ -58,6 +60,14 @@ QSlider::groove:horizontal { height:4px; background: #243346; border-radius:2px;
 QSlider::sub-page:horizontal { background:#4be5c0; border-radius:2px; }
 QSlider::handle:horizontal { background:#cdfdf5; width:14px; border-radius:7px; margin:-5px 0; }
 QToolTip { color: #f0f6fa; background: #1d2b3a; border: 1px solid #496176; padding: 5px; }
+
+QTabWidget#settingsTabs::pane { border: none; border-top: 1px solid #263646; }
+QTabBar#settingsBar::tab {
+    color: #a7bed2; padding: 10px 16px 12px; margin-right: 16px;
+    border-bottom: 3px solid transparent;
+}
+QTabBar#settingsBar::tab:hover { color: #e1e8ef; }
+QTabBar#settingsBar::tab:selected { color: #4be5c0; border-bottom-color: #4be5c0; font-weight: 600; }
 
 QPushButton#view { border: 0; min-height: 31px; padding: 0 13px; color: #9ab0c7; background: #172230; font-size: 13px; }
 QPushButton#view:hover { background: #26394a; color: #eaf3ff; }

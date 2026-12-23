@@ -69,6 +69,8 @@ class Prediction:
     road: np.ndarray
     intent: np.ndarray
     history_s: float
+    # Per-boundary lateral uncertainty at DISTANCES, for the SR renderer only.
+    lane_std: np.ndarray | None = None
 
     @property
     def confidence(self):
@@ -111,6 +113,7 @@ def parse(vision: np.ndarray, policy: np.ndarray, seconds: float) -> Prediction:
         vision[105:111],
         intent / intent.sum(),
         seconds,
+        deviation(lanes[1, :, :, 0]),
     )
 
 

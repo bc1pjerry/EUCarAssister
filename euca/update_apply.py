@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import ctypes as c
 from ctypes import wintypes as wt
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import msvcrt
@@ -20,6 +20,7 @@ from zipfile import ZipFile
 from . import distribution, installer, plugin
 from .assets import NETWORKS, ROOT, ensure_models
 from .distribution import RUNTIME, digest, install_packages
+from .navindex import index_path, lane_path
 
 UPDATES = RUNTIME / "updates"
 APP = "EUCarAssister"
@@ -32,6 +33,7 @@ ATLAS = Path(".cache/europe.json.gz")
 FLAGS = ("-B", "-E", "-s")
 JOB = re.compile(r"stage-[a-z0-9_]{8,32}")
 LOCK = Path(os.environ["LOCALAPPDATA"]) / APP / "dashboard.lock"
+MAINTENANCE = r"Local\EuroGo.Maintenance"
 _scheduled = False
 
 
@@ -62,7 +64,7 @@ def _index(root):
     for name, expected in files.items():
         installer.local(root / name)
         if digest(root / name) != expected:
-            raise ValueError("程序文件已修改，请先修复或使用完整安装包")
+            raise ValueError("程序文件已修改，请先修复或重新获取官方 Windows 版")
     return files
 
 
@@ -99,8 +101,8 @@ def launch(archive: Path, sha256: str):
     if _scheduled:
         raise RuntimeError("请等待上一次更新完成")
     archive = Path(archive)
-    if not installer.PORTABLE or not installer.COMPLETE.is_file():
-        raise RuntimeError("应用内安装仅支持已安装的 Windows 玩家包")
+    if not installer.PORTABLE or not installer.COMPLETE.is_file() or not installer.RECEIPT.is_file():
+        raise RuntimeError("请先启动 Windows 版欧卡助手并完成首次准备，再进行应用内更新。")
     if plugin.running():
         raise RuntimeError("请完全退出欧卡 2 后再更新")
     if archive.parent != UPDATES:
@@ -151,7 +153,7 @@ def _smoke(root, site):
 def _dependencies(old, exe, record):
     """Prepare changed dependencies before touching the live application or its plugins."""
     RUNTIME.mkdir()
-    for name in (SITE, SITE / "ready", ATLAS, Path("models")):
+    for name in (SITE, SITE / "ready", Path("models")):
         installer.local(old / name)
     ready = old / SITE / "ready"
     replace_site = not ready.is_file() or ready.read_text() != digest(ROOT / "wheels.lock.json")
@@ -165,9 +167,13 @@ def _dependencies(old, exe, record):
             (ROOT / "models").mkdir(exist_ok=True)
             shutil.copyfile(source, ROOT / "models" / name)
     ensure_models(download=True)
-    if (old / ATLAS).is_file():
-        (ROOT / ATLAS).parent.mkdir(exist_ok=True)
-        shutil.copyfile(old / ATLAS, ROOT / ATLAS)
+    if exe is None:
+        return replace_site
+    for name in (ATLAS, index_path(ATLAS), lane_path(ATLAS)):
+        installer.local(old / name)
+        if (old / name).is_file():
+            (ROOT / name).parent.mkdir(exist_ok=True)
+            shutil.copyfile(old / name, ROOT / name)
     # npm's workspace junctions are absolute. Keep its temporary tree shallow,
     # off the nested update path, and never move it over the live tools.
     with tempfile.TemporaryDirectory(dir=old / ".runtime") as temp:
@@ -243,13 +249,47 @@ def _switch(old, changes, replace_site, restart):
     shutil.rmtree(backup, ignore_errors=True)
 
 
+@contextmanager
+def _maintenance(wait=5000):
+    """Share the launcher's session mutex through validation, swap and restart."""
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateMutexW.argtypes = [wt.LPVOID, wt.BOOL, wt.LPCWSTR]
+    kernel.CreateMutexW.restype = wt.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
+    kernel.WaitForSingleObject.restype = wt.DWORD
+    kernel.ReleaseMutex.argtypes = kernel.CloseHandle.argtypes = [wt.HANDLE]
+    handle = kernel.CreateMutexW(None, False, MAINTENANCE)
+    if not handle:
+        raise c.WinError(c.get_last_error())
+    try:
+        result = kernel.WaitForSingleObject(handle, wait)
+        if result == 0xFFFFFFFF:
+            raise c.WinError(c.get_last_error())
+        if result not in (0, 0x80):  # WAIT_OBJECT_0 or WAIT_ABANDONED
+            raise RuntimeError("欧卡助手正在启动或维护中，请稍后重试。")
+        try:
+            yield
+        finally:
+            kernel.ReleaseMutex(handle)
+    finally:
+        kernel.CloseHandle(handle)
+
+
+@_maintenance()
 def _apply(old, restart):
     installer.stopped()
     for path in (old, old / ".runtime", old / RECEIPT, old / ".runtime/setup.lock"):
         installer.local(path)
-    # The separate Nav launcher also keeps this executable mapped on Windows.
-    with (old / PYTHON).open("r+b"):
-        pass
+    # Windows may briefly retain a just-exited process image. Still refuse to
+    # touch the installation while an independent navigation process uses it.
+    for attempt in range(6):
+        try:
+            with (old / PYTHON).open("r+b"):
+                break
+        except PermissionError:
+            if attempt == 5:
+                raise
+            time.sleep(.2)
     with (old / ".runtime/setup.lock").open("a+b") as handle:
         msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
         before, after = _index(old), _index(ROOT)
@@ -257,7 +297,14 @@ def _apply(old, restart):
         record = json.loads((old / RECEIPT).read_bytes())
         if record["format"] != installer.FORMAT or _version(ROOT) <= _version(old):
             raise RuntimeError("版本不兼容")
-        exe = installer.validate_game(record["exe"])
+        # The standalone EXE can be used before the user has selected a game.
+        # Never silently drop an old game's association or its plugin ownership.
+        if "exe" in record:
+            exe = installer.validate_game(record["exe"])
+        elif record.get("portable") is True and record.get("plugins") == {}:
+            exe = None
+        else:
+            raise RuntimeError("缺少已关联的游戏目录，请先修复游戏配置")
         changes, plugins = [], []
         for name in sorted(before.keys() | after.keys()):
             if before.get(name) != after.get(name):
@@ -265,7 +312,7 @@ def _apply(old, restart):
                 if name not in before and (old / name).exists():
                     raise RuntimeError("发布文件与本地文件冲突")
                 changes.append((old / name, ROOT / name if name in after else None, before.get(name)))
-        for name in installer.PLUGINS:
+        for name in (installer.PLUGINS if exe is not None else ()):
             file = plugin.destination(exe, name)
             if not file.exists():
                 record["plugins"].pop(name, None)  # Respect manually disabled plugins.
@@ -279,7 +326,10 @@ def _apply(old, restart):
             record["plugins"][name] = new
         owned = record["files"].copy()
         replace_site = _dependencies(old, exe, record)
-        for name in [ATLAS, *(Path("models") / f for f in NETWORKS)]:
+        assets = [Path("models") / f for f in NETWORKS]
+        if exe is not None:
+            assets.extend((index_path(ATLAS), lane_path(ATLAS), ATLAS))
+        for name in assets:
             target, src = old / name, ROOT / name
             current = digest(target) if target.is_file() else None
             new = digest(src)
@@ -330,9 +380,11 @@ def main():
         failed = (job / "rollback").exists()
         message = "更新未完成，恢复文件已保留，请退出游戏后修复。" if failed else "更新未完成，已保留原版本。"
         message += "\n请关闭游戏和独立导航，检查目录权限、网络及插件版本后重试。"
-        c.windll.user32.MessageBoxW(None, message, APP, 0x30)
-        if exited and not failed and not LOCK.exists():
-            _spawn(old, "euca")
+        c.windll.user32.MessageBoxW(None, message, "欧卡助手", 0x30)
+        if exited and not failed:
+            with suppress(OSError, RuntimeError), _maintenance(0):
+                if not LOCK.exists():
+                    _spawn(old, "euca")
     finally:
         if not (job / "rollback").exists():
             _spawn(old, "euca.update_apply", "--clean", str(os.getpid()), job.name)

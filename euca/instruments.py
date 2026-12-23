@@ -28,7 +28,7 @@ from .drawing import (
 
 def current(state: State):
     d = state.result
-    return d if d and (state.kind != "live" or time.perf_counter() - d.stamp < 0.25) else None
+    return d if d and (state.kind != "live" or d.fresh(time.perf_counter())) else None
 
 
 def source_name(state):
@@ -88,7 +88,7 @@ class Instruments(QWidget):
         data = current(s)
         truck = data.truck if data and (s.kind != "live" or s.sdk_flags & 4) else None
         valid = truck.valid if truck else 0
-        road = data.road if data and (s.kind != "live" or not s.sdk_flags or s.sdk_flags & 4) else None
+        road = data.road if data and not data.scene.hidden else None
         adv = data.advice if data else None
         with QPainter(self) as p:
             p.setRenderHint(QPainter.Antialiasing)
@@ -140,11 +140,17 @@ class Instruments(QWidget):
             label(p, (20, y1 - 35, 85, 22), "挡位  " + gear, 13, MUTED)
             label(p, (100, y1 - 35, w - 120, 22), "剩余里程  " + distance, 13, MUTED, RIGHT)
 
-            label(p, (20, y1 + 12, 140, 25), "道路感知", 15, LIGHT, LEFT, True)
+            source = "道路感知"
+            if data and data.scene.map_view is not None:
+                source = "地图 + 视觉" if data.scene.lines else "地图参考"
+            elif data and s.kind == "live" and not data.scene.hidden:
+                source = "仅视觉"
+            label(p, (20, y1 + 12, 140, 25), source, 15, LIGHT, LEFT, True)
             n = len(data.scene.visible) if road else 0
             count = f"前视 {n} 辆" if road and not road.exterior else "—"
             label(p, (142, y1 + 12, w - 162, 25), count, 12, SKY if n else MUTED, RIGHT)
-            lanes = f"{data.prediction.confidence:.0%}" if road else "—"
+            pred = data.prediction if road else None
+            lanes = f"{pred.confidence:.0%}" if pred is not None else "—"
             lead = next((v for v in data.scene.visible if v.lead), None) if road else None
             gap = f"约 {lead.forward:.0f} m" if lead else "—"
             route = road.route.description if road else "—"
@@ -154,7 +160,7 @@ class Instruments(QWidget):
                 (
                     "模型车道置信度",
                     lanes,
-                    MINT if road and data.prediction.confidence >= 0.5 else AMBER if road else MUTED,
+                    MINT if pred is not None and pred.confidence >= 0.5 else AMBER if pred is not None else MUTED,
                 ),
                 ("同车道前车", gap, LIGHT if gap != "—" else MUTED),
                 ("小地图", route, LIGHT if road and road.route.trace else MUTED),

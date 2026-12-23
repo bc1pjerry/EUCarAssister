@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPolygonF
+from PySide6.QtCore import QRectF, Qt
+from PySide6.QtGui import QColor, QLinearGradient, QPolygonF, QRadialGradient
 
 
 class VehicleMesh:
@@ -45,23 +45,41 @@ class VehicleMesh:
         self.rear(back, x1, x2, y1, z1, z2)
         self.top(roof, x1, x2, y1, y2, z2)
 
-    def shade(self, w, back, front):
-        for blur, colour in (
-            (0.65, "#09718495"),
-            (0.37, "#14354653"),
-            (0.20, "#1d1e3342"),
-            (0.05, "#39233847"),
-        ):
-            poly = []
-            for i in range(24):
-                angle = math.pi * i / 12
-                a, b = math.cos(angle), math.sin(angle)
-                x = math.copysign(w - 0.18, a) + a * (0.2 + blur)
-                y = (back + 0.45 if b < 0 else front - 0.45) + b * (0.38 + blur)
-                poly.append((x + 0.12, y - 0.14, 0.012))
-            self.face(colour, *poly)
+    def shade(self, w, back, front, brake=False):
+        # Project the footprint first so softness follows perspective and
+        # yaw, even when a distant vehicle occupies just a few pixels.
+        a, b = self.pt(0, back, 0), self.pt(0, front, 0)
+        radius = self.pt(w, back, 0).x() - a.x()
+        length = math.hypot(b.x() - a.x(), b.y() - a.y())
+        self.p.save()
+        self.p.translate((a + b) * 0.5)
+        self.p.rotate(math.degrees(math.atan2(b.x() - a.x(), a.y() - b.y())))
+        self.p.scale(1.52 * radius, 0.60 * length + radius * 0.33)
+        g = QRadialGradient(0, 0, 1)
+        g.setColorAt(0, QColor("#a6070c14"))
+        g.setColorAt(0.50, QColor("#6a0b111a"))
+        g.setColorAt(0.78, QColor("#20141a24"))
+        g.setColorAt(1, QColor("#00141a24"))
+        self.p.setBrush(g)
+        self.p.drawEllipse(QRectF(-1, -1, 2, 2))
+        self.p.restore()
+        if brake:
+            self.p.save()
+            self.p.translate(a)
+            self.p.scale(1.65 * radius, 0.50 * radius)
+            glow = QRadialGradient(0, 0, 1)
+            glow.setColorAt(0, QColor("#90ff261f"))
+            glow.setColorAt(1, QColor("#00fa2520"))
+            self.p.setBrush(glow)
+            self.p.drawEllipse(QRectF(-1, -1, 2, 2))
+            self.p.restore()
 
     def tyres(self, y, width, outer, r):
+        if self.cy > 40:
+            for sign in (-1, 1):
+                self.rear("#202329", *sorted((sign * (outer - width), sign * outer)), y, 0, r)
+            return
+
         def yz(t):
             return y - r * math.sin(t), r - r * math.cos(t)
 
@@ -81,7 +99,7 @@ class VehicleMesh:
 
     def tractor(self, brake=False, blink=(False, False)):
         """Short-wheelbase tractor. Its shape doesn't imply a detected trailer."""
-        self.shade(1.29, -3.25, 2.81)
+        self.shade(1.29, -3.25, 2.81, brake)
         self.tyres(1.43, 0.39, 1.22, 0.52)
         self.block(-0.58, 0.58, -3.22, 2.12, 0.39, 0.96, "#242d39", "#273745")
         for s in (-1, 1):
@@ -96,11 +114,11 @@ class VehicleMesh:
                 "#668095",
             )
         # Cab back wall and curved roof fairing.
-        blue = ("#327fea", "#135bc3", "#0845a4")
+        blue = ("#4586eb", "#1456ba", "#062b75")
         self.block(
             -1.23, 1.23, 0.39, 2.72, 0.50, 3.43, blue, ("#6bb5ff", "#408ef9", "#2e6fe0"), "#1653ab"
         )
-        self.rear(("#6faefe", "#2b70cf"), -1.16, 1.16, 0.38, 1.38, 3.35)
+        self.rear(("#71a6ee", "#276cd2", "#104594"), -1.16, 1.16, 0.38, 1.38, 3.35)
         for x in (-0.92, -0.65, -0.38, -0.11, 0.16, 0.43, 0.70, 0.97):
             self.rear("#913c7ad5", x - 0.058, x + 0.028, 0.36, 1.51, 3.17)
             self.rear("#608ecafa", x + 0.027, x + 0.045, 0.35, 1.51, 3.17)
@@ -113,7 +131,7 @@ class VehicleMesh:
             (1.09, 1.01, 3.86),
             (-1.09, 1.01, 3.86),
         )
-        self.top(("#b9e3ff", "#71b8fc", "#3996ff"), -1.09, 1.09, 1.01, 2.52, 3.86)
+        self.top(("#9ad0ff", "#5ba3fd", "#246bd4"), -1.09, 1.09, 1.01, 2.52, 3.86)
         self.top("#d6eeff", -1.04, 1.04, 2.48, 2.54, 3.87)
         self.top(("#4183c4", "#2159a2"), -0.54, 0.54, 1.38, 2.14, 3.88)
         self.top(("#235081", "#4e91c9"), -0.49, 0.49, 1.42, 2.07, 3.89)
@@ -173,7 +191,7 @@ class VehicleMesh:
         self.block(-1.21, 1.21, -3.08, -2.76, 0.39, 0.86, "#172432", "#49596c")
         self.rear("#b7c4ce", -0.27, 0.27, -3.09, 0.5, 0.68)
         for i, s in enumerate((-1, 1)):
-            lamp = "#ff301f" if brake else "#df2538"
+            lamp = "#ff301f" if brake else "#a9192a"
             self.rear(lamp, *sorted((s * 0.65, s * 1.13)), -3.10, 0.52, 0.73)
             self.rear(
                 "#ff9c7c" if brake else "#fe6973", *sorted((s * 0.68, s * 1.11)), -3.11, 0.66, 0.69
@@ -185,40 +203,48 @@ class VehicleMesh:
         self.shade(0.95, 0, 4.4)
         self.tyres(0.86, 0.23, 0.93, 0.32)
         self.tyres(3.63, 0.23, 0.93, 0.32)
-        self.block(-0.945, 0.945, 0.05, 4.34, 0.25, 0.82, ("#8c99a8", "#677888"), "#b8c2cd", "#8294a7")
-        self.rear("#445260", -0.85, 0.85, 0.03, 0.25, 0.40)
-        self.top(("#c3cfdb", "#e8edf2", "#9dabb9"), -0.914, 0.914, 0.09, 4.29, 0.84)
-        y = 0.98 if oncoming else 0.44
-        end = 3.86 if oncoming else 3.44
-        self.face(
-            ("#334356", "#758696", "#405266"),
-            (-0.87, y, 0.85),
-            (0.87, y, 0.85),
-            (0.74, y + 0.76, 1.43),
-            (-0.74, y + 0.76, 1.43),
-        )
         s = self.near
-        self.face(
-            "#445466",
-            (0.88 * s, y, 0.84),
-            (0.88 * s, end, 0.84),
-            (0.74 * s, end - 0.6, 1.43),
-            (0.74 * s, y + 0.76, 1.43),
-        )
-        self.top(("#f2f6fa", "#c7d3de", "#a0b0be"), -0.755, 0.755, y + 0.73, end - 0.55, 1.45)
-        self.rear("#344658" if oncoming else "#c9d3dc", -0.42, 0.42, 0.02, 0.46, 0.61)
+        self.face(("#89919a", "#5b636e", "#373e49"),
+                  (s * 0.80, 0.03, 0.23), (s * 0.96, 0.30, 0.27), (s * 0.96, 4.03, 0.27),
+                  (s * 0.83, 4.36, 0.52), (s * 0.91, 3.86, 0.83), (s * 0.94, 0.35, 0.86))
+        self.face(("#ced4dc", "#9099a4", "#626c78"),
+                  (-0.94, 0.34, 0.82), (-0.93, 3.94, 0.82), (-0.76, 4.38, 0.75),
+                  (0.76, 4.38, 0.75), (0.93, 3.94, 0.82), (0.94, 0.34, 0.82),
+                  (0.79, 0.02, 0.79), (-0.79, 0.02, 0.79))
+        self.face(("#a7b0bc", "#7c8792", "#575f6a"),
+                  (-0.78, 0.05, 0.21), (-0.93, 0.08, 0.34), (-0.95, 0.24, 0.66),
+                  (-0.79, 0.02, 0.81), (0, 0, 0.84), (0.79, 0.02, 0.81),
+                  (0.95, 0.24, 0.66), (0.93, 0.08, 0.34), (0.78, 0.05, 0.21))
+        self.rear("#424954", -0.76, 0.76, 0.03, 0.21, 0.31)
+        # The glasshouse is narrower than the shoulders. A longer hood
+        # and white lamps are reserved for confirmed oncoming traffic.
+        y, end = (1.05, 3.92) if oncoming else (0.42, 3.52)
+        self.face(("#7e8894", "#373f49"),
+                  (s * 0.90, y, 0.82), (s * 0.90, end, 0.82),
+                  (s * 0.70, end - 0.70, 1.46), (s * 0.72, y + 0.74, 1.46))
+        self.face(("#505d6a", "#222a34"),
+                  (s * 0.88, y + 0.17, 0.88), (s * 0.88, end - 0.18, 0.88),
+                  (s * 0.73, end - 0.76, 1.41), (s * 0.74, y + 0.80, 1.41))
+        self.face(("#d6dbe3", "#adb5be", "#868f9b"),
+                  (-0.91, y, 0.83), (-0.73, y + 0.73, 1.44), (-0.56, y + 0.79, 1.49),
+                  (0.56, y + 0.79, 1.49), (0.73, y + 0.73, 1.44), (0.91, y, 0.83))
+        self.face(("#303943", "#687583", "#28303c"),
+                  (-0.82, y + 0.02, 0.88), (-0.67, y + 0.72, 1.41),
+                  (0, y + 0.74, 1.45), (0.67, y + 0.72, 1.41), (0.82, y + 0.02, 0.88))
+        self.face(("#e0e4e8", "#bfc7d0", "#8b949f"),
+                  (-0.73, y + 0.73, 1.44), (-0.70, end - 0.70, 1.46), (-0.55, end - 0.55, 1.49),
+                  (0.55, end - 0.55, 1.49), (0.70, end - 0.70, 1.46), (0.73, y + 0.73, 1.44),
+                  (0, y + 0.69, 1.46))
         if oncoming:
-            self.rear("#344658", -0.53, 0.53, 0.0, 0.33, 0.45)
-            self.rear("#f5fbff", -0.28, 0.28, -0.01, 0.40, 0.53)
-            self.top(("#ffffff", "#cfd7e5"), -0.80, 0.80, 0.14, 0.92, 0.86)
+            self.rear("#313941", -0.59, 0.59, 0, 0.31, 0.48)
+            self.top(("#dce2e8", "#aab3bd"), -0.77, 0.77, 0.07, 1.03, 0.86)
+        self.rear("#b6c1cc", -0.27, 0.27, 0, 0.39, 0.53)
         for sign in (-1, 1):
-            self.face(
-                "#d7e3eb" if oncoming is None else ("#f4fcff" if oncoming else "#ea5356"),
-                (0.44 * sign, 0.01, 0.61),
-                (0.86 * sign, 0.01, 0.57),
-                (0.87 * sign, 0.01, 0.77),
-                (0.47 * sign, 0.01, 0.73),
-            )
+            lamp = "#545f6a" if oncoming is None else ("#f6fcff" if oncoming else "#c34448")
+            self.face(lamp, (0.39 * sign, 0.01, 0.60), (0.85 * sign, 0.08, 0.55),
+                      (0.91 * sign, 0.16, 0.74), (0.43 * sign, 0.01, 0.71))
+            if self.cy < 40:
+                self.top("#666e78", *sorted((0.89 * sign, 1.05 * sign)), 2.57, 2.76, 1.02)
 
     def heavy(self, bus=False, oncoming=None):
         if oncoming and not bus:

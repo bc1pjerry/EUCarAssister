@@ -1,4 +1,4 @@
-"""Perspective SR rendering. Geometry comes only from the same frame as the camera panel."""
+"""Perspective SR rendering. Neutral SDK-aligned pavement and observed lane markings."""
 
 from __future__ import annotations
 
@@ -6,39 +6,36 @@ import math
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QLinearGradient, QPainter, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QLinearGradient, QPainter, QPainterPath, QPen, QPolygonF, QRadialGradient
 
-from .drawing import CENTER, LEFT, RIGHT, label, box, font, stroke
+from .drawing import CENTER, LEFT, box, label, stroke
 from .surround import DEPTH
 from .vehicles import VehicleMesh
 
-INK = "#17283b"
-BLUE = "#1367dd"
-SLATE = "#526779"
-
 
 class Lens:
-    """Perspective camera tilted down toward a truck. Road coordinates are in metres."""
+    """Fixed chase camera. Lanes and vehicle meshes use the same perspective."""
 
-    behind = 25.7
-    height = 17.0
+    behind = 57.0
+    height = 19.0
     pitch = math.radians(20.0)
     c, s = math.cos(pitch), math.sin(pitch)
 
-    def __init__(self, w, h):
+    def __init__(self, w, h, compact=False):
         self.w, self.h = w, h
-        self.f = h * 1.8
-        self.fx = self.f * min(1.15, max(0.87, w / h))
-        self.cx = w * 0.5
-        self.vanish = -0.245 * h
+        # Route Advisor can cover the right half of the MAN infotainment
+        # screen. Keep all essential content on the unobstructed side.
+        self.safe = w * 0.52 if compact else w
+        self.cx = self.safe * 0.5
+        self.vanish = -0.195 * h
+        # Anchor the cab on the ground at 80.5% of the screen. The lens
+        # never zooms in response to noisy per-frame confidence or range.
+        self.f = h * self.c * (self.c * self.behind + self.s * self.height) / self.height
+        self.fx = self.f * min(1.18, max(0.82, self.safe / h))
         self.cy = self.vanish + self.f * self.s / self.c
 
     def point(self, x, y, z=0.0):
         ground = self.height - z
-        # Compress the far field into the top of the display. Distance
-        # labels always refer to the original unsquashed scene coordinates.
-        if y > 43.0:
-            y = 43.0 + 14.0 * (1.0 - math.exp(-(y - 43.0) / 14.0))
         forward = y + self.behind
         depth = self.c * forward + self.s * ground
         return QPointF(
@@ -54,17 +51,20 @@ def gradient(h, *stops):
     return g
 
 
+def _under_cab(points):
+    """Damp the nearest heading where the dashboard hides the pavement."""
+    return 5.0 * np.tanh(np.minimum(0.0, points - DEPTH[0]) / 5.0)
+
+
 def road_width(scene):
-    points = np.arange(-10.0, scene.extent + 0.2, 1.0)
+    start = -1.0 if scene.map_view is not None else -14.0
+    points = np.append(np.arange(start, scene.extent, 1.0), scene.extent)
 
     def extend(line):
         if line is None:
             return None
-        # Continue the local heading only a few metres under the icon.
-        # Damp the extrapolation behind the cab where there are no pixels.
         tangent = np.clip((line[3] - line[0]) / 3, -0.13, 0.13)
-        behind = np.minimum(0.0, points - DEPTH[0])
-        return np.interp(points, DEPTH, line) + 5.0 * np.tanh(behind / 5.0) * tangent
+        return np.interp(points, DEPTH, line) + _under_cab(points) * tangent
 
     return points, tuple(extend(line) for line in scene.lines)
 
@@ -93,198 +93,215 @@ def stripe(p, lens, ys, xs, colour, dash, phase, width):
         ribbon(p, lens, ys, xs - width, xs + width, colour)
 
 
+def mapped_road(p, lens, scene, night):
+    # Draw traffic splines as a common bed without outlining individual
+    # movements through a junction. None of these strokes describe paint.
+    surface = "#41464f" if night else "#c9cfd7"
+    sky = "#181a1f" if night else "#f6f7f9"
+    bed = gradient(lens.h, (0, sky), (.18, surface), (.84, surface), (1, sky))
+    line = "#86909e" if night else "#939dab"
+    edge = gradient(lens.h, (0, "#00000000"), (.16, line), (.84, line), (1, "#00000000"))
+    pen = QPen(QBrush(edge), max(.85, lens.h * .0036))
+    divider = QPen(QBrush(edge), max(.8, lens.h * .0028))
+    p.save()
+    p.setPen(Qt.NoPen)
+    p.setBrush(bed)
+    pavement = QPainterPath()
+    pavement.setFillRule(Qt.WindingFill)
+    outlines = []
+    for strip in scene.map_view.strips:
+        left = [lens.point(x, y) for x, y in strip.left]
+        right = [lens.point(x, y) for x, y in strip.right]
+        pavement.addPolygon(QPolygonF(left + right[::-1]))
+        pavement.closeSubpath()
+        if not strip.junction:
+            outlines.extend(((pen, left), (pen, right)))
+            for line in strip.dividers:
+                outlines.append((divider, [lens.point(x, y) for x, y in line]))
+    p.drawPath(pavement)
+    p.setBrush(Qt.NoBrush)
+    p.setOpacity(.76)
+    for style, points in outlines:
+        p.setPen(style)
+        p.drawPolyline(QPolygonF(points))
+    p.restore()
+
+
 def highway(p, lens, s, night=False):
     ys, lines = road_width(s)
-    a, b = lines[1:3]
-    mid = (a + b) * 0.5
-    width = np.maximum((b - a) * 0.5, 0.96)
-    horizon = min(0.50, lens.point(0, ys[-1]).y() / lens.h)
-    fade = gradient(
-        lens.h,
-        (0.0, "#00c7d0da"),
-        (horizon, "#13ccd6df"),
-        (horizon + 0.13, "#79c9d4df"),
-        (0.85, "#c0c1ceda"),
-        (1.0, "#acccd6e0"),
-    )
-    adjacent = "#a827384c" if night else "#55d8dfe6"
-    if night:
-        fade = gradient(lens.h, (0, "#082038"), (0.58, "#263f57"), (1, "#253750"))
-    ribbon(p, lens, ys, a, b, adjacent if s.divided else fade)
-    for i, x in enumerate(lines):
+    left, right = lines[1:3]
+    top = lens.point(0, s.extent).y() / lens.h
+
+    def mist(colour, end=top):
+        # Fade the geometry itself. A short lane must not mask a distant
+        # vehicle or move the horizon of the entire scene.
+        clear = QColor(colour)
+        clear.setAlpha(0)
+        if s.map_view is not None:
+            return gradient(lens.h, (end, clear), (min(end + .08, .735), colour),
+                            (.75, colour), (.82, clear))
+        return gradient(lens.h, (end, clear), (end + 0.095, colour), (0.84, colour), (1, clear))
+
+    if s.surface is not None:
+        # The paired verges can remain visible after the dashes end.
+        # A neutral road bed carries no claim about lanes or a route.
+        surface = s.surface
+        end = lens.point(0, surface.extent).y() / lens.h
+        y = np.linspace(-14.0, surface.extent, 48)
+        middle = surface.center + surface.slope * (np.maximum(y, DEPTH[0]) + _under_cab(y))
+        lo, hi = middle - surface.width * 0.5, middle + surface.width * 0.5
+        ribbon(p, lens, y, lo, hi, mist("#a23e4249" if night else "#9dc5cad1", end))
+        # A verge has a softer edge than a measured lane marking.
+        edge = mist("#3789909a" if night else "#36939ba6", end)
+        for x in (lo, hi):
+            ribbon(p, lens, y, x - 0.064, x + 0.064, edge)
+
+    asphalt = "#8c34383f" if night else "#75c6cbd1"
+    ribbon(p, lens, ys, left, right, mist(asphalt))
+    for i in (0, 3, 1, 2):
+        x = lines[i]
         if x is None:
             continue
-        is_outer = i in (0, 3)
-        dashed = s.dashed[i - 1] if not is_outer else False
-        if is_outer:
-            ribbon(p, lens, ys, *((x, a) if i == 0 else (b, x)), adjacent)
-        stripe(p, lens, ys, x, "#a990a3b7" if is_outer else "#ca657d98", dashed, s.phase, 0.104)
-        stripe(p, lens, ys, x, "#dcecff" if night else "#f9ffffff", dashed, s.phase, 0.083 if night else 0.067)
-    # The shaded centre denotes a measured lane. A policy path is a separate line.
-    use = (ys > 1.0) & (not s.divided)
-    y = ys[use]
-    x = mid[use]
-    half = np.minimum(1.24, width[use] - 0.22)
-    tint = gradient(
-        lens.h,
-        (max(0.05, horizon - 0.01), "#14529cff"),
-        (horizon + 0.12, "#883888ff"),
-        (0.62, "#c43186f5"),
-        (0.81, "#282177f8"),
-        (1.0, "#002177f8"),
-    )
-    if night:
-        tint = gradient(lens.h, (0, "#002375db"), (0.4, "#d6248bfc"), (0.7, "#e00862df"), (1, "#000861f1"))
-    ribbon(p, lens, y, x - half, x + half, tint)
-    for sign in (-1, 1):
-        edge = x + half * sign
-        ribbon(p, lens, y, edge - 0.033, edge + 0.033, "#8b237fea")
+        outer = i in (0, 3)
+        if outer:
+            end = s.outer_extent[int(i == 3)] if s.outer_extent else s.extent
+            stop = ys.searchsorted(end, side="right")
+            fade = lens.point(0, end).y() / lens.h
+            lo, hi = (x, left) if i == 0 else (right, x)
+            ribbon(p, lens, ys[:stop], lo[:stop], hi[:stop], mist(asphalt, fade))
+            colour = mist("#729ca3ad" if night else "#709098a2", fade)
+            stripe(p, lens, ys[:stop], x[:stop], colour, False, s.phase, 0.078)
+        else:
+            colour = mist("#e7d0d4dc" if night else "#d0838c97")
+            stripe(p, lens, ys, x, colour, s.dashed[i - 1], s.phase, 0.095)
+
+    if s.divided:
+        return
+    # A subtle wash identifies the observed lane. Only a verified policy
+    # trace gets a saturated blue path, clipped inside both boundaries.
+    start = ys.searchsorted(1.0)
+    peak = max(0.58, (top + 0.81) * 0.5)
+    tint = gradient(lens.h, (top, "#00248bff"), (min(top + 0.10, peak), "#252e8dff"),
+                    (peak, "#503483ff" if night else "#37237bff"), (0.81, "#00248bff"))
+    ribbon(p, lens, ys[start:], left[start:] + 0.13, right[start:] - 0.13, tint)
     if s.path is not None:
-        stripe(p, lens, s.path[:, 0], s.path[:, 1], "#e6f3fbff", False, 0.0, 0.052)
-    # A short fade-out prevents an abrupt horizon where the fit ends.
-    y_end = lens.point(0, ys[-1]).y()
-    g = gradient(
-        lens.h,
-        (0.0, "#f9fbfe"),
-        (max(0.0, y_end / lens.h), "#f1f5f8"),
-        (min(0.86, y_end / lens.h + 0.107), "#00f0f5f9"),
-    )
-    if night:
-        top = max(0.0, y_end / lens.h)
-        g = gradient(lens.h, (0, "#091524"), (top, "#0b192a"), (min(0.9, top + 0.16), "#000b192a"))
-    p.fillRect(QRectF(0, 0, lens.w, lens.h), g)
+        y, x = s.path.T
+        room = np.minimum(x - np.interp(y, ys, left), np.interp(y, ys, right) - x)
+        half = np.clip(room - 0.13, 0, 0.42)
+        end = lens.point(0, y[-1]).y() / lens.h
+        peak = max(0.69, (end + 0.80) * 0.5)
+        beam = gradient(lens.h, (end, "#003597ff"), (min(end + 0.068, peak), "#ed3b9fff"),
+                        (peak, "#ff0876f9"), (0.80, "#001c79fc"))
+        ribbon(p, lens, y, x - half, x + half, beam)
 
 
-def _hint(p, x, y, caption, scale=1.0, active=False):
-    px = max(10, round(12 * scale))
-    p.setFont(font(px, True))
-    w = p.fontMetrics().horizontalAdvance(caption) + 18 * scale
-    h = px + 11 * scale
-    box(p, (x - w / 2, y + 1, w, h), "#26435769", h / 2)
-    box(p, (x - w / 2, y, w, h), BLUE if active else "#edffffff", h / 2)
-    label(p, (x - w / 2, y, w, h), caption, px, "#ffffff" if active else INK, CENTER, True)
-
-
-def objects(p, lens, scene, detail):
-    tags = []
+def objects(p, lens, scene):
+    heading = np.gradient((scene.lines[1] + scene.lines[2]) * 0.5) if scene.lines else None
     for v in sorted(scene.tracks, key=lambda t: -t.forward):
-        if v.forward > 135:
+        if not 1.5 < v.forward <= DEPTH[-1]:
             continue
         near = lens.point(v.side, v.forward)
         if not -25 < near.x() < lens.w + 25:
             continue
         angle = 0.0
-        if scene.lines and v.forward < scene.extent:
-            line = (scene.lines[1] + scene.lines[2]) * 0.5
-            angle = math.atan(float(np.interp(v.forward, DEPTH, np.gradient(line))))
+        if heading is not None and v.forward < scene.extent:
+            angle = math.atan(float(np.interp(v.forward, DEPTH, heading)))
         oncoming = True if v.oncoming else (False if v.lead else None)
         p.save()
-        p.setOpacity(max(0.08, 1.0 - v.age / 0.18))
+        p.setOpacity(max(0.08, 1 - v.age / 0.18))
         body = VehicleMesh(p, lens, v.side, v.forward, angle)
         if v.label == 0:
             body.car(oncoming)
         else:
             body.heavy(v.label == 1, oncoming)
         p.restore()
-        if detail and v.age == 0 and (v.lead or v.box.score >= 0.52):
-            top = body.pt(0, 3.8 if v.label == 0 else 10.0, 1.52 if v.label == 0 else 3.45)
-            title = ("对向" if v.oncoming else "") + v.title
-            if v.forward < 90.0:
-                title += f"  ≈{v.forward:.0f} m"
-            tags.append((top.x(), top.y(), title, v.lead))
-    if detail:
-        scale = min(1.26, max(0.85, lens.h / 545))
-        placed = []
-        for tx, ty, t, lead in reversed(tags):
-            x = min(lens.w - 70 * scale, max(70 * scale, tx))
-            y = max(12, ty - 30 * scale)
-            if any(abs(x - ox) < 132 * scale and abs(y - oy) < 29 * scale for ox, oy in placed):
-                continue
-            if len(placed) < 5:
-                _hint(p, x, y, t, scale, lead)
-                placed.append((x, y))
 
 
-def legend(p, w, h, scene, truck, d):
-    scale = min(1.35, max(0.82, h / 555))
-    pad = max(14, round(w * 0.032))
-    if truck and truck.valid & 1:
-        number = f"{abs(truck.speed) * 3.6:.0f}"
-        label(
-            p,
-            (pad - 3, pad - 15, 155, 87 * scale),
-            number,
-            round(58 * scale),
-            INK,
-            LEFT,
-            True,
-            "Segoe UI",
-        )
-        tw = p.fontMetrics().horizontalAdvance(number)
-        label(
-            p,
-            (pad + tw + 5, pad + 29 * scale, 74, 22 * scale),
-            "km/h",
-            round(14 * scale),
-            SLATE,
-            LEFT,
-            True,
-            "Segoe UI",
-        )
-        if truck.valid & 2 and 0 < truck.limit < 65:
-            radius = 20 * scale
-            center = QPointF(pad + radius, pad + 93 * scale)
-            stroke(p, "#e8423b", 4 * scale)
-            p.setBrush(QColor("#ffffff"))
-            p.drawEllipse(center, radius, radius)
-            label(
-                p,
-                (pad, center.y() - radius, 2 * radius, 2 * radius),
-                f"{truck.limit * 3.6:.0f}",
-                round(17 * scale),
-                INK,
-                CENTER,
-                True,
-                "Segoe UI",
-            )
-    elif w > 440:
-        label(p, (pad, pad, 132, 24), "SR  路况", 16, INK, LEFT, True)
-    if scene.divided:
-        caption = "分道线附近"
-    elif scene.paint:
-        caption = "路面标线"
-    elif scene.lines:
-        caption = "模型车道"
-    else:
-        caption = "车道未确认"
-    if scene.path is not None:
-        caption += "  ·  预测轨迹"
-    label(p, (w - 240 - pad, pad, 240, 23), caption, round(13 * scale), SLATE, RIGHT, True)
-    if scene.issue:
-        label(
-            p,
-            (0, h * (0.40 if scene.tracks else 0.21), w, 27),
-            scene.issue,
-            round(14 * scale),
-            "#905509" if scene.divided else SLATE,
-            CENTER,
-            True,
-        )
-    if d.road.light or d.road.gate:
-        _hint(p, w * 0.5, 12, "疑似栏杆" if d.road.gate else d.road.light, scale)
-    for i, hit in enumerate(scene.mirrors):
-        if hit:
-            x = pad + 44 if not i else w - pad - 44
-            _hint(p, x, h * 0.52, "左镜有车" if i == 0 else "右镜有车", scale)
-    label(
-        p,
-        (pad, h - 40, w - pad * 2, 24),
-        "前视估算   ·   " + str(len(scene.visible)) + " 辆",
-        12,
-        SLATE,
-        LEFT,
-        True,
-    )
+def instruments(p, lens, truck, night):
+    # Large, quiet speed reading at left, local speed-limit sign at right.
+    w, h = lens.safe, lens.h
+    scale = min(h / 432, w / 380)
+    narrow = w < 1.15 * h
+    size = (55 if narrow else 81 if night else 64) * scale
+    pad = (16 if narrow else 22) * scale
+    ink, muted = ("#f5f6f8", "#bac1cc") if night else ("#20242b", "#555f6c")
+    speed = f"{abs(truck.speed) * 3.6:.0f}" if truck.valid & 1 else "—"
+    label(p, (pad - size * 0.04, 0, size * 2, size * 1.25), speed,
+          size, ink, LEFT, False, "Segoe UI")
+    label(p, (pad, size * 1.04, size, size * 0.37), "km/h", max(10, size * 0.26),
+          muted, LEFT, True, "Segoe UI")
+    if truck.valid & 2 and 0 < truck.limit < 65:
+        radius = (30 if night and not narrow else 23) * scale
+        center = QPointF(w - pad - radius, pad + radius)
+        stroke(p, "#e83c39", radius * 0.19)
+        p.setBrush(QColor("#fcfcfd"))
+        p.drawEllipse(center, radius, radius)
+        number = f"{truck.limit * 3.6:.0f}"
+        label(p, (center.x() - radius, center.y() - radius, 2 * radius, 1.95 * radius),
+              number, radius * (0.85 if len(number) == 3 else 1.04),
+              "#181a1e", CENTER, True, "Segoe UI")
+
+
+def alerts(p, lens, d, night):
+    scene, road = d.scene, d.road
+    w, h = lens.safe, lens.h
+    scale = min(h / 432, w / 380)
+    size = max(11, round((21 if night else 16) * scale))
+    # Keep uncertainty explicit even in the smallest HUD. Diagnostics
+    # and object labels remain available in the camera and side panel.
+    if not scene.lines or scene.divided:
+        caption = "车道待确认" if scene.divided else "车道未确认"
+        mapped = scene.map_view is not None
+        if mapped:
+            caption = "地图参考"
+            size = max(11, round(size * .82))
+        elif scene.issue == "视角未知":
+            caption = scene.issue
+        elif road.exterior or scene.issue == "请回正驾驶视角":
+            caption = "请回正驾驶视角"
+        if scene.issue == "游戏菜单或已暂停":
+            caption = "已暂停"
+        bg = "#df191c21" if night else "#e5f4f5f7"
+        width = (len(caption) + 1.25) * size
+        box(p, ((w - width) / 2, h * 0.932 - size * 0.83, width, size * 1.66), bg, size * 0.5)
+        colour = ("#c5cbd4" if night else "#4d5662") if mapped else ("#ffc46a" if night else "#864607")
+        label(p, (0, h * 0.932 - size, w, size * 2), caption, size, colour, CENTER, True)
+        if scene.hidden:
+            return
+
+    if road.light or road.gate:
+        # Leave the long-range centre clear. A detected signal has no
+        # reliable 3D location, so show it with the instruments instead.
+        x, y = ((w - 39 * scale, 99 * scale) if w < 1.15 * h
+                else (w - 52 * scale, 119 * scale))
+        if road.light:
+            box(p, (x - 13 * scale, y - 30 * scale, 26 * scale, 60 * scale), "#17191d", 10 * scale)
+            for i, (name, colour) in enumerate((("红灯", "#ff4840"), ("黄灯", "#ffbd34"), ("绿灯", "#31df7b"))):
+                p.setPen(Qt.NoPen)
+                p.setBrush(QColor(colour if road.light == name else "#41454b"))
+                p.drawEllipse(QPointF(x, y + (i - 1) * 18 * scale), 7 * scale, 7 * scale)
+        if road.gate:
+            box(p, (w - 6 * size, y + 34 * scale, 5 * size, 1.7 * size), "#ec282225", 0.5 * size)
+            label(p, (w - 6 * size, y + 34 * scale, 5 * size, 1.7 * size),
+                  "疑似栏杆", size, "#ffce77", CENTER, True)
+    for i, seen in enumerate(scene.mirrors):
+        if not seen:
+            continue
+        # Anchor the indication to its mirror, not to a guessed position
+        # or distance on the road.
+        x = (w - 38 * scale) if i else 38 * scale
+        p.save()
+        p.translate(x, h * 0.61)
+        p.scale(scale if i else -scale, scale)
+        tint = "#ffbb4b" if night else "#c26b08"
+        stroke(p, tint, 3)
+        p.drawRoundedRect(QRectF(-12, -18, 24, 36), 7, 7)
+        p.drawLine(QPointF(-12, 7), QPointF(12, 7))
+        p.drawLine(QPointF(-12, 12), QPointF(-19, 18))
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor(tint))
+        p.drawPolygon(QPolygonF([QPointF(0, -12), QPointF(-7, 0), QPointF(7, 0)]))
+        p.restore()
 
 
 def tractor(p, lens, d):
@@ -296,18 +313,25 @@ def tractor(p, lens, d):
     VehicleMesh(p, lens, 0, 0).tractor(brake, blink)
 
 
-def render_sr(p: QPainter, d, w, h, detail=True):
+def render_sr(p: QPainter, d, w, h, detail=True, *, night=False, compact=False):
     p.save()
-    p.setRenderHint(QPainter.Antialiasing)
-    p.setClipRect(QRectF(0, 0, w, h), Qt.IntersectClip)
-    lens = Lens(w, h)
-    scene = d.scene
-    bg = gradient(h, (0.0, "#fcfdff"), (0.22, "#f0f4f8"), (0.64, "#dde6ee"), (1.0, "#cbd7e3"))
-    p.fillRect(QRectF(0, 0, w, h), bg)
-    if scene.lines:
-        highway(p, lens, scene)
-    objects(p, lens, scene, detail)
+    p.setRenderHints(QPainter.Antialiasing | QPainter.TextAntialiasing)
+    rect = QRectF(0, 0, w, h)
+    p.setClipRect(rect, Qt.IntersectClip)
+    lens = Lens(w, h, compact)
+    bg = QRadialGradient(QPointF(lens.cx, 0.62 * h), max(0.8 * h, lens.safe * 0.65))
+    bg.setColorAt(0, QColor("#30343a" if night else "#e3e6eb"))
+    bg.setColorAt(1, QColor("#14161a" if night else "#f8f9fa"))
+    p.fillRect(rect, bg)
+    if d.scene.map_view is not None:
+        mapped_road(p, lens, d.scene, night)
+    if d.scene.lines:
+        highway(p, lens, d.scene, night)
+    objects(p, lens, d.scene)
     tractor(p, lens, d)
-    if detail:
-        legend(p, w, h, scene, d.truck, d)
+    # Screenshots and plain videos have no SDK gauges. The desktop panel
+    # already reports missing telemetry, so leave the scene unobstructed.
+    if detail and d.truck is not None:
+        instruments(p, lens, d.truck, night)
+    alerts(p, lens, d, night)
     p.restore()

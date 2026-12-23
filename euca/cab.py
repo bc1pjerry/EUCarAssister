@@ -55,11 +55,13 @@ def compose(result, tile, compact=False):
 class Cab:
     def __init__(self):
         self.link = None
+        self.gps_sample = None
         self.retry = self.last = self.compact_until = 0.0
         self.id = self.hits = self.stamp = 0
         self.message = ""
 
     def release(self):
+        self.gps_sample = None
         if self.link:
             self.link.stop()
         self.id = self.hits = self.stamp = 0
@@ -100,8 +102,8 @@ class Cab:
         if not (
             stats[2] and state.target.focused() and d
             and (state.sdk_flags & 4 or (not state.sdk_flags and d.truck is None))
-            and 0 <= now - d.stamp < 0.25 and not state.engaged
-            and not d.road.exterior and not (d.truck and d.truck.active)
+            and d.fresh(now) and not state.engaged
+            and (not d.road.exterior or d.scene.map_view is not None) and not (d.truck and d.truck.active)
         ):
             self.release()
             self.message = "中控屏待机"
@@ -124,6 +126,7 @@ class Cab:
         return drawn
 
     def _update(self, data, now):
+        self.gps_sample = None
         busy = set()
         tiles = self.link.screens(1.9, gps_only=True, busy_ids=busy)
         matches = [
@@ -151,5 +154,7 @@ class Cab:
                 self.compact_until = now + 1.6
             rgba = compose(data, tile, now < self.compact_until)
             self.link.present((self.id,), rgba, data.stamp)
+            # Expose only the already verified original thumbnail to the local reader.
+            self.gps_sample = self.link.pid, data.stamp, tile
         else:
             self.link.discover(self.id)

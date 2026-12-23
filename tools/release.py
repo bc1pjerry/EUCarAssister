@@ -8,7 +8,8 @@ from zipfile import ZipFile
 
 from euca.assets import ROOT
 from euca.distribution import digest
-from euca.updates import Release, VERSION, ASSET, MANIFEST, parse
+from euca.package import ARCHIVE, PLAYER
+from euca.updates import Release, VERSION, MANIFEST, parse
 
 
 def sign(release):
@@ -24,13 +25,19 @@ def sign(release):
 
 
 def main():
-    archive = ROOT / "dist" / ASSET
+    archive = ARCHIVE
+    for file in (archive, PLAYER):
+        if digest(file) != file.with_name(file.name + ".sha256").read_text("ascii").split()[0]:
+            raise ValueError("本地发布文件校验失败")
     notes = (ROOT / "RELEASE.md").read_text("utf8").strip()
     with ZipFile(archive) as bundle:
         if bundle.testzip():
             raise ValueError("损坏的压缩包")
-        for file in ("version.py", "updates.py", "update_apply.py", "update_ui.py"):
-            if bundle.read("EUCarAssister/euca/" + file) != (ROOT / "euca" / file).read_bytes():
+        if digest(PLAYER) != digest(ROOT / "EuroGo.exe"):
+            raise ValueError("请先重新打包单文件程序")
+        for file in ("euca/version.py", "euca/updates.py", "euca/update_apply.py", "euca/installer.py",
+                     "euca/update_ui.py", "native/EuroGo.cs", "native/Integration.cs", "native/Portable.cs"):
+            if bundle.read("EUCarAssister/" + file) != (ROOT / file).read_bytes():
                 raise ValueError("请先重新打包")
     value = sign(Release(VERSION, notes, archive.stat().st_size, digest(archive), ""))
     metadata = (json.dumps(asdict(value), ensure_ascii=False, indent=2) + "\n").encode("utf8")

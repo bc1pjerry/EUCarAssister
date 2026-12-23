@@ -122,7 +122,31 @@ def node_env(engine):
     return env
 
 
-def build_tools(home, archives, addons=None):
+def _run(command, cancelled=None, **options):
+    """The GUI owns this single direct Node child, never an external shell."""
+    if not cancelled:
+        return subprocess.run(command, **options)
+    if cancelled():
+        raise InterruptedError("已停止准备")
+    check = options.pop("check", False)
+    options.setdefault("stdout", subprocess.DEVNULL)
+    options.setdefault("stderr", subprocess.DEVNULL)
+    with subprocess.Popen(command, creationflags=subprocess.CREATE_NO_WINDOW, **options) as proc:
+        try:
+            while proc.poll() is None:
+                if cancelled():
+                    raise InterruptedError("已停止准备")
+                time.sleep(.15)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+        result = subprocess.CompletedProcess(command, proc.returncode)
+        if check:
+            result.check_returncode()
+        return result
+
+
+def build_tools(home, archives, addons=None, *, cancelled=None):
     """Use a fixed workspace path: npm's local workspace junctions are absolute on Windows."""
     engine, maps = home / "node", home / "maps"
     parser = maps / PARSER
@@ -138,9 +162,9 @@ def build_tools(home, archives, addons=None):
     env["NPM_CONFIG_CACHE"] = str(home / "npm-cache")
     env["NPM_CONFIG_USERCONFIG"] = str(home / "npmrc")
     (home / "npmrc").write_text("registry=https://registry.npmjs.org/\n")
-    subprocess.run([node, npm / "bin/npm-cli.js", "ci", "--no-audit", "--no-fund",
-                    "--ignore-scripts", "-w", "@truckermudgeon/parser", "-w", "@truckermudgeon/generator"],
-                   cwd=maps, env=env, check=True)
+    _run([node, npm / "bin/npm-cli.js", "ci", "--no-audit", "--no-fund",
+          "--ignore-scripts", "-w", "@truckermudgeon/parser", "-w", "@truckermudgeon/generator"],
+         cancelled, cwd=maps, env=env, check=True)
     output = parser / "build/Release"
     if addons:
         output.mkdir(parents=True, exist_ok=True)
@@ -160,19 +184,32 @@ def build_tools(home, archives, addons=None):
     return output
 
 
-def ensure_tools():
+def ensure_tools(*, cancelled=None):
     marker = TOOLS / "ready"
     portable = (PAYLOAD / "python").is_dir()
-    tag = digest(Path(__file__)) + hashlib.sha256(str(TOOLS).encode()).hexdigest()
+    suffix = hashlib.sha256(str(TOOLS).encode()).hexdigest()
     if portable:
-        tag += "".join(digest(PAYLOAD / name) for name in ADDONS)
-    if (marker.is_file() and marker.read_text() == tag and (TOOLS / "node/node.exe").is_file()
+        suffix += "".join(digest(PAYLOAD / name) for name in ADDONS)
+    tag = digest(Path(__file__)) + suffix
+    old = "78dd05921ab7c9e1998e4b34f8c948063ecaf3f369e79051742b4278aa26575f" + suffix
+    if (marker.is_file() and not marker.is_symlink() and (TOOLS / "node/node.exe").is_file()
             and (TOOLS / "maps/node_modules/tsx").is_dir()
             and all((TOOLS / "maps" / PARSER / "build/Release" / name).is_file() for name in ADDONS)):
-        return
+        installed = marker.read_text()
+        if installed == tag:
+            return
+        # The previous portable build uses the very same pinned parser.
+        # A new SR output format alone should not trigger an npm reinstall.
+        if (portable and installed == old and
+                all(digest(TOOLS / "maps" / PARSER / "build/Release" / name) == digest(PAYLOAD / name)
+                    for name in ADDONS)):
+            with ZipFile(PAYLOAD / "node.zip") as bundle:
+                with bundle.open(f"node-v{NODE}-win-x64/node.exe") as exe:
+                    if hashlib.file_digest(exe, "sha256").hexdigest() == digest(TOOLS / "node/node.exe"):
+                        return
     clear_owned(TOOLS)
     if portable:
-        build_tools(TOOLS, PAYLOAD, PAYLOAD)
+        build_tools(TOOLS, PAYLOAD, PAYLOAD, cancelled=cancelled)
     else:
         archives = ROOT / ".cache/release-meta"
         for name, spec in ARCHIVES.items():
@@ -182,22 +219,34 @@ def ensure_tools():
     marker.write_text(tag)
 
 
-def generate_map(game, target):
+def generate_map(game, target, *, cancelled=None):
+    from .laneindex import add_lane_index, game_key
+    from .navindex import publish_map
     from .navmap import build
     engine, maps = TOOLS / "node", TOOLS / "maps"
     node = [engine / "node.exe", "--max-old-space-size=8192", "--import", "tsx"]
+    key = game_key(game)
     with tempfile.TemporaryDirectory(dir=RUNTIME) as work:
         folder = Path(work)
         env = node_env(engine)
         with (folder / "parser.log").open("wb") as log:
             for args in ([PARSER / "index.ts", "-i", game],
                          ["packages/clis/generator/index.ts", "graph", "-m", "europe", "-i", folder]):
-                result = subprocess.run([*node, *args, "-o", folder], cwd=maps, env=env,
-                                        stdout=log, stderr=subprocess.STDOUT)
+                result = _run([*node, *args, "-o", folder], cancelled, cwd=maps, env=env,
+                              stdout=log, stderr=subprocess.STDOUT)
                 if result.returncode:
                     raise RuntimeError(f"地图解析阶段 {args[0]} 失败，检查游戏版本、磁盘空间和内存。")
+            # Optional local names. Keep the parser's English names as a fallback.
+            with Path(__file__).with_name("navlocale.js").open("rb") as script:
+                result = _run([*node, "--input-type=module", "-", game, folder], cancelled,
+                              cwd=maps, env=env, stdin=script, stdout=log, stderr=subprocess.STDOUT)
+                if result.returncode:
+                    print("未能读取游戏中文地名，将使用原始地图名称。")
         result = folder / "europe.json.gz"
-        version = build(folder, result)
+        version = build(folder, result, key=key)
+        if key != game_key(game):
+            raise RuntimeError("欧卡 2 或 DLC 正在更新，保留上次地图。")
         target.parent.mkdir(exist_ok=True)
-        result.replace(target)
+        if not add_lane_index(result, target, key):
+            publish_map(result, target)
         return version

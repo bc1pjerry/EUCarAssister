@@ -12,8 +12,8 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
-from . import plugin, updates
-from .settings import button, text
+from . import updates
+from .settings import button, maintenance_blocker, text
 
 
 def _request(action, release, archive, inbox, stop):
@@ -65,6 +65,10 @@ class Updates(QObject):
     def start(self, action="check"):
         if self.window.closing or self.operation or self.installing:
             return
+        if self.window.worker.state.preparing:
+            if action == "check" and self.automatic():
+                self.startup.start()
+            return
         self.startup.stop()
         self.stop.clear()
         self.operation = action
@@ -73,7 +77,7 @@ class Updates(QObject):
         self.message = {
             "check": "正在检查 GitHub Releases…",
             "download": "正在下载更新…",
-            "prepare": "正在核对文件并准备安装，请勿关闭助手或启动游戏…",
+            "prepare": "正在核对更新文件，请勿关闭助手或启动游戏…",
         }[action]
         self.percent = 0
         threading.Thread(target=_request, args=(action, self.release, self.archive, self.inbox, self.stop),
@@ -102,7 +106,7 @@ class Updates(QObject):
                 self.message = "发现新版本" if value else "当前已是最新版本"
             elif kind == "download":
                 self.archive = value
-                self.message = "更新包已校验，退出游戏后即可安装"
+                self.message = "更新包已校验，退出游戏后即可更新"
             elif kind == "prepare":
                 self.installing = True
             elif kind == "cancelled":
@@ -121,15 +125,17 @@ class _Controls(QWidget):
     def __init__(self, parent, model):
         super().__init__(parent)
         self.model = model
+        self.settings_dialog = parent
         layout = QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(16)
         layout.addWidget(text(f"软件更新  ·  v{updates.VERSION}", "title"))
         layout.addStretch()
         self.auto = QCheckBox("启动时自动检查更新")
         self.auto.setChecked(model.automatic())
         layout.addWidget(self.auto)
-        layout.addSpacing(12)
         self.action = button("", self.open_details)
+        self.action.setMinimumWidth(112)
         layout.addWidget(self.action)
         model.changed.connect(self.refresh)
         parent.accepted.connect(self.save)
@@ -151,7 +157,7 @@ class _Controls(QWidget):
             self.model.start()
         dialog = _Details(self, self.model)
         if dialog.exec() == QDialog.Accepted:
-            self.parentWidget().accept()
+            self.settings_dialog.accept()
         dialog.deleteLater()
 
 
@@ -159,7 +165,7 @@ class _Details(QDialog):
     def __init__(self, parent, model):
         super().__init__(parent)
         self.model = model
-        self.setWindowTitle("EUCarAssister · 软件更新")
+        self.setWindowTitle("欧卡助手 · 软件更新")
         self.setFixedWidth(480)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 20)
@@ -177,6 +183,7 @@ class _Details(QDialog):
         for item in (self.title, self.state, self.notes, self.progress, self.hint):
             layout.addWidget(item)
         row = QHBoxLayout()
+        row.setSpacing(16)
         self.cancel = button("取消下载", self.cancel_download, "stop")
         self.close_button = button("关闭", self.reject)
         self.action = button("", self.act, "primary")
@@ -219,13 +226,13 @@ class _Details(QDialog):
         self.close_button.setText("后台下载" if downloading else "关闭")
         self.action.setVisible(not m.operation)
         if not release:
-            self.hint.setText("自动检查只提示新版本，下载和安装均需要手动确认。")
+            self.hint.setText("自动检查只提示新版本，下载和更新均需要手动确认。")
             self.action.setText("重新检查")
         elif updates.can_install():
-            self.hint.setText("请先结束录制、断开实时连接并退出欧卡 2。安装完成后助手将重新启动。")
-            self.action.setText("安装并重启" if m.archive else "下载更新")
+            self.hint.setText("请先结束录制、停止手机共享、断开连接并退出欧卡 2。更新完成后助手将重新启动。")
+            self.action.setText("更新并重启" if m.archive else "下载更新")
         else:
-            self.hint.setText("仅完成安装的玩家包支持应用内更新。可在 GitHub 获取新版本。")
+            self.hint.setText("当前运行方式暂不支持应用内更新。可在 GitHub 获取最新版免安装程序。")
             self.action.setText("查看发布页")
         self.adjustSize()
 
@@ -245,22 +252,17 @@ class _Details(QDialog):
     def install(self):
         m = self.model
 
-        def allowed():
-            state = m.window.worker.state
-            return not (m.window.closing or state.kind == "live" or state.engaged or state.recording
-                        or m.window.phone.server or plugin.running())
-
         try:
-            if not allowed():
-                self.state.setText("请结束录制、断开实时连接并退出游戏后再安装")
+            if reason := maintenance_blocker(m.window):
+                self.state.setText(reason)
                 return
             if QMessageBox.question(
-                self, "安装更新", f"保存设置并退出助手，安装 v{m.release.version} 后重新启动？",
+                self, "确认更新", f"保存设置并退出助手，更新至 v{m.release.version} 后重新启动？",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No
             ) != QMessageBox.Yes:
                 return
-            if not allowed():
-                self.state.setText("游戏或录制状态已变化，更新已暂停")
+            if reason := maintenance_blocker(m.window):
+                self.state.setText(reason)
                 return
             m.start("prepare")
         except Exception as exc:

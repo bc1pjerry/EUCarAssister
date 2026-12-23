@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .calibration import Viewport
 from .markings import Paint, XPIX, Y0, YPIX, detect_paint
 from .scene import Traffic, Route, Box, barrier, read_map
 from .vision import Camera, Prediction, DISTANCES
@@ -79,16 +80,16 @@ def project_lanes(pred, lanes, cam, width, height):
     )
 
 
-def projection_valid(pred, lanes, cam, width, height):
+def projection_valid(pred, lanes, cam, width, height, view=Viewport()):
     """Reject an uncorroborated corridor that spans the shoulder or two lanes."""
-    sample_y = (Y0 + 88 * YPIX) * height
+    sample_y = view.y(Y0 + 88 * YPIX) * height
     pair = []
     for line in project_lanes(pred, lanes, cam, width, height):
         x, y = line[::-1].T
-        if not (y[0] < sample_y < y[-1]) or np.any(np.diff(y[y > height * 0.44]) <= 0):
+        if not (y[0] < sample_y < y[-1]) or np.any(np.diff(y[y > height * view.y(.44)]) <= 0):
             return False
         pair.append(np.interp(sample_y, y, x) / width)
-    return 90 * XPIX < pair[1] - pair[0] < 179 * XPIX and pair[0] < cam.center < pair[1]
+    return 90 * XPIX < (pair[1] - pair[0]) * view.zoom < 179 * XPIX and pair[0] < cam.center < pair[1]
 
 
 def locate_vehicle(b: Box, camera: Camera, w: int, h: int):
@@ -123,11 +124,33 @@ def side_markings(boxes, cam, width, height, pred):
     return tuple(result)
 
 
-def observe(frame, camera: Camera, pred: Prediction, traffic: Traffic, stamp=None) -> Road:
+def observe_offset(frame, camera, traffic, stamp, view, guide):
+    """Off-axis SR never runs the driving policy or makes lead/signal claims."""
+    if guide is None:
+        return Road(Route(), (), False, "请回正驾驶视角", None, None, None, "", False,
+                    (False, False), (False, False), ())
+    objects = traffic.inspect(frame, stamp)
+    obstruction = any(b.label == 2 and b.w > .18 and b.h > .27 and b.bottom > .58
+                      and abs(b.cx-camera.center) < .18 and b.score >= .5 for b in objects)
+    if obstruction:
+        return Road(Route(), (), False, "请确认驾驶室视角", None, None, None, "", False,
+                    (False, False), (False, False), (), exterior=True)
+    boxes = tuple(b for b in objects if b.label == 9 or (
+        b.label in (0, 1, 2) and not b.mirror and b.score >= .56
+        and abs(b.cx-camera.center) < .18 and b.bottom > camera.horizon
+    ))
+    paint = detect_paint(frame, view=view)
+    if paint is None:
+        paint = detect_paint(frame, faint=True, view=view, guide=(camera, *guide))
+    return Road(read_map(frame), boxes, False, "标线证据不足", None, None, None, "", False,
+                (False, False), (False, False), (), paint)
+
+
+def observe(frame, camera: Camera, pred: Prediction, traffic: Traffic, stamp=None, *, view=Viewport()) -> Road:
     height, width = frame.shape[:2]
     boxes = traffic.inspect(frame, stamp)
     route = read_map(frame)
-    paint = detect_paint(frame)
+    paint = detect_paint(frame, view=view)
     # A large truck and no road cues cannot distinguish the exterior camera
     # from a blocked windscreen. Withhold lane-relative claims in either case.
     exterior = bool(
@@ -146,7 +169,8 @@ def observe(frame, camera: Camera, pred: Prediction, traffic: Traffic, stamp=Non
     )
     lanes, problem = sight_lines(pred, camera, width, height, boxes)
     pavement = frame[
-        round(height * 0.44) : round(height * 0.55) : 5, round(width * 0.435) : round(width * 0.565) : 5
+        round(height * view.y(.44)) : round(height * view.y(.55)) : 5,
+        round(width * view.x(.435)) : round(width * view.x(.565)) : 5
     ]
     # Missing radiance cannot be recovered from 8-bit clips.
     if np.mean(np.min(pavement, axis=2) > 249) > 0.50:
@@ -155,8 +179,8 @@ def observe(frame, camera: Camera, pred: Prediction, traffic: Traffic, stamp=Non
     if not paint and not problem and not exterior:
         # Only lower image thresholds when the model and road geometry agree.
         # A faint pair may improve SR but cannot independently enable control.
-        paint = detect_paint(frame, faint=True)
-        if pred.confidence < 0.42 or not projection_valid(pred, lanes, camera, width, height):
+        paint = detect_paint(frame, faint=True, view=view)
+        if pred.confidence < 0.42 or not projection_valid(pred, lanes, camera, width, height, view):
             problem = "标线证据不足"
     if paint and paint.divided(camera):
         problem = "靠近分道线，车道归属待确认"

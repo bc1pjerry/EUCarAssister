@@ -149,7 +149,7 @@ def _target(release):
     if number(release.version) <= number(VERSION):
         raise UpdateError("不能安装相同或更低版本。")
     if not can_install():
-        raise UpdateError("请使用已安装的 Windows 玩家包进行应用内更新。")
+        raise UpdateError("请先启动 Windows 版欧卡助手并完成首次准备，再进行应用内更新。")
     path = CACHE / f"EUCarAssister-{release.version}-win-x64.zip"
     for item in (RUNTIME, CACHE, path):
         if item.is_symlink() or item.is_junction() or item.resolve() != item:

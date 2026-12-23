@@ -51,7 +51,7 @@ unmap = api(kernel, "UnmapViewOfFile", wt.BOOL, pointer)
 def library():
     path = NATIVE / "euca_capture.dll"
     if not path.is_file():
-        raise RuntimeError("缺少采集模块，请先运行 setup.cmd")
+        raise RuntimeError("缺少采集模块，请运行欧卡助手安装程序进行修复。")
     lib = c.WinDLL(str(path))
     api(lib, "open_capture", c.c_long, HWND, u32, c.POINTER(pointer))
     api(lib, "read_capture", c.c_int, pointer, pointer, c.c_size_t, pointer, pointer, pointer)

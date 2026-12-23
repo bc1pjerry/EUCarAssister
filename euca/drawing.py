@@ -100,7 +100,7 @@ def lane_fill(p, data, w, h, scale):
     else:
         left, right = project_lanes(data.prediction, data.road.lanes, cam, w, h)
     p.save()
-    p.setClipRect(QRectF(w * 0.18, h * 0.19, w * 0.65, h * 0.453), Qt.IntersectClip)
+    p.setClipRect(QRectF(w * 0.18, h * 0.19, w * 0.65, h * 0.49), Qt.IntersectClip)
     p.setPen(Qt.NoPen)
     grad = QLinearGradient(0, h * 0.627, 0, h * cam.horizon)
     grad.setColorAt(0, QColor("#16328cff"))
@@ -133,7 +133,7 @@ def lane_fill(p, data, w, h, scale):
 
 def overlay(p, data, w, h, details=True):
     road, scene = data.road, data.scene
-    if road.exterior or scene.issue == "游戏菜单或已暂停":
+    if scene.hidden or road.exterior:
         return
     scale = max(0.72, min(1.65, w / 1050))
     p.setRenderHint(QPainter.Antialiasing)
@@ -148,7 +148,8 @@ def overlay(p, data, w, h, details=True):
         elif b.label < 3 and b not in visible:
             continue
         x, y, bw, bh = b.x * w, b.y * h, b.w * w, b.h * h
-        color = AMBER if b is road.lead or b.mirror else MINT
+        lead = b in visible and visible[b].lead
+        color = AMBER if lead or b.mirror else MINT
         if b.light:
             color = {"红灯": CORAL, "黄灯": AMBER, "绿灯": MINT}[b.light]
         stroke(p, "#80152c3c", 3.6 * scale)
@@ -163,7 +164,7 @@ def overlay(p, data, w, h, details=True):
             desc = ("对向" if track.oncoming else "") + track.title
             if track.forward < 90.0:
                 desc += f"  ≈{track.forward:.0f} m"
-        if details and (b is road.lead or b.score > 0.50 or b.light):
+        if details and (lead or b.score > 0.50 or b.light):
             tag(
                 p,
                 max(4, min(w - 90 * scale, x + bw / 2 - 40 * scale)),
@@ -264,9 +265,8 @@ class Preview(QWidget):
         p.drawImage(
             QRectF(0, 0, dw, dh), QImage(image.data, iw, ih, image.strides[0], QImage.Format_BGR888)
         )
-        if self.show_marks and not (
-            self.state.kind == "live" and self.state.sdk_flags and not self.state.sdk_flags & 4
-        ):
+        if self.show_marks and (self.state.kind != "live" or (
+                d.fresh(time.perf_counter()) and (not self.state.sdk_flags or self.state.sdk_flags & 4))):
             overlay(p, d, dw, dh, details)
         p.restore()
 
@@ -285,7 +285,7 @@ class Preview(QWidget):
                 return
             p.fillRect(self.rect(), QColor("#080d12"))
             live = self.state.kind == "live"
-            stale = live and time.perf_counter() - d.stamp >= 0.25
+            stale = live and not d.fresh(time.perf_counter())
             menu = live and self.state.sdk_flags and not self.state.sdk_flags & 4
             if self.view == 2 or menu or stale:
                 self.camera(p, d, w, h)
@@ -294,7 +294,6 @@ class Preview(QWidget):
             elif self.view == 1:
                 mid = round(w * 0.52)
                 self.camera(p, d, mid - 2, h, True)
-                tag(p, 14, 14, "前视局部", LIGHT)
                 p.save()
                 p.translate(mid, 0)
                 render_sr(p, d, w - mid, h)
@@ -343,7 +342,7 @@ class Hud(QWidget):
             and d
             and s.target
             and s.target.focused()
-            and time.perf_counter() - d.stamp < 0.25
+            and d.fresh(time.perf_counter())
             and s.sdk_flags & 4
             and d.truck
         ):
@@ -382,6 +381,7 @@ class Hud(QWidget):
             data = self.state.result
             if self.show_marks and self.view in (1, 2):
                 overlay(p, data, w, h)
+            show_gauges = False
             if self.view in (0, 1):
                 from .sr import render_sr
 
@@ -393,10 +393,14 @@ class Hud(QWidget):
                 clip = QPainterPath()
                 clip.addRoundedRect(QRectF(0, 0, edge, edge * 0.92), 12, 12)
                 p.setClipPath(clip)
-                render_sr(p, data, edge, edge * 0.92, detail=edge >= 240)
+                show_gauges = edge >= 240
+                render_sr(p, data, edge, edge * 0.92, detail=show_gauges)
                 p.restore()
-            text = ("辅助中" if self.state.engaged else "未接管") + "    " + info(self.state)
-            if data.truck and data.truck.valid & 1:
+            text = "辅助中" if self.state.engaged else "未接管"
+            note = info(self.state)
+            if note and note != "仅观察 · 不发送控制" and (self.view == 2 or note != data.scene.issue):
+                text += "    " + note
+            if not show_gauges and data.truck and data.truck.valid & 1:
                 text = f"{data.truck.speed * 3.6:.0f} km/h    " + text
             size = max(13, round(w / 116))
             p.setFont(font(size, True))

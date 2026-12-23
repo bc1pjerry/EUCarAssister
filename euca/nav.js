@@ -93,93 +93,6 @@ const cn = {
   Þórshöfn: '索尔斯港',
   Werlte: '韦尔特',
 }
-function nearest(p, max) {
-  let best = -1
-  for (let i = 0; i < rows.length; i++) {
-    const n = rows[i]
-    if (!n[2] || Math.abs(n[0] - p[0]) > max) continue
-    const d = dist(n, p)
-    if (d < max) {
-      best = i
-      max = d
-    }
-  }
-  return best
-}
-// A state is a node and its travel direction. Never reverse inside a junction.
-function route(start, end, bearing, target, seed) {
-  if (start < 0 || end < 0) return []
-  const costs = new Float64Array(rows.length * 2).fill(Infinity)
-  const prev = new Int32Array(costs.length).fill(-1),
-    heap = []
-  function push(id, cost, parent) {
-    if (cost >= costs[id]) return
-    costs[id] = cost
-    prev[id] = parent
-    let i = heap.length
-    while (i && heap[(i - 1) >> 1][0] > cost) {
-      heap[i] = heap[(i - 1) >> 1]
-      i = (i - 1) >> 1
-    }
-    heap[i] = [cost, id]
-  }
-  function trace(id) {
-    const result = []
-    for (let k = id; k >= 0; k = prev[k]) result.push(point(k))
-    return result.reverse()
-  }
-  if (seed != null) push(seed, 0, -1)
-  else {
-    push(start * 2, 0, -1)
-    push(start * 2 + 1, 0, -1)
-  }
-  while (heap.length) {
-    const [cost, id] = heap[0],
-      tail = heap.pop()
-    if (heap.length) {
-      let i = 0
-      while (2 * i + 1 < heap.length) {
-        let j = 2 * i + 1
-        if (j + 1 < heap.length && heap[j + 1][0] < heap[j][0]) j++
-        if (heap[j][0] >= tail[0]) break
-        heap[i] = heap[j]
-        i = j
-      }
-      heap[i] = tail
-    }
-    if (cost !== costs[id]) continue
-    if (id >> 1 === end) return trace(id)
-    const a = point(id),
-      edges = a[3 + (id & 1)]
-    for (let j = 0; j < edges.length; j += 2) {
-      const b = point(edges[j])
-      if (
-        seed == null &&
-        cost === 0 &&
-        bearing != null &&
-        Math.cos(Math.atan2(b[0] - a[0], a[1] - b[1]) - bearing) < -0.35
-      )
-        continue
-      push(edges[j], cost + edges[j + 1], id)
-    }
-  }
-  // A city centre may snap to an isolated service road.
-  if (target) {
-    let best = 1000,
-      chosen = -1
-    for (let id = 0; id < costs.length; id++) {
-      if (!Number.isFinite(costs[id]) || !point(id)[2]) continue
-      const d = dist(target, point(id))
-      if (d < best) {
-        best = d
-        chosen = id
-      }
-    }
-    if (chosen >= 0) return trace(chosen)
-  }
-  return []
-}
-
 const $ = (s) => document.querySelector(s)
 const canvas = $('canvas'),
   ctx = canvas.getContext('2d'),
@@ -189,7 +102,9 @@ async function request(path, ms) {
   const control = new AbortController(),
     timer = setTimeout(() => control.abort(), ms)
   try {
-    const res = await fetch(path, { headers: { Authorization: 'Bearer ' + token }, signal: control.signal })
+    const headers = { Authorization: 'Bearer ' + token }
+    if (path === '/fix' && gameRoute?.window) headers['X-EuroGo-Segment'] = gameRoute.window.revision
+    const res = await fetch(path, { headers, signal: control.signal, cache: 'no-store' })
     if (!res.ok) throw Error(res.status)
     return await res.json()
   } finally {
@@ -197,8 +112,8 @@ async function request(path, ms) {
   }
 }
 const dist = (a, b) => Math.hypot(a[0] - b[0], a[1] - b[1])
-const point = (i) => rows[i >> 1]
 const key = (a, b) => a * rows.length + b
+const browseScale = 0.09
 const metric = (d) => (d < 1000 ? Math.round(d) + ' 米' : (d / 1000).toFixed(1) + ' 公里')
 const paths = new Map(),
   turns = new Map(),
@@ -206,37 +121,83 @@ const paths = new Map(),
   ferries = new Set(),
   segments = [],
   polygons = []
-const stopKinds = {
-  gas_ico: '加油站',
-  parking_ico: '停车区',
-  service_ico: '维修站',
-  garage_large_ico: '车库',
+let atlas, selected, savedView, gameRoute
+
+new ResizeObserver(([entry]) => {
+  $('main').style.setProperty('--shelf', Math.ceil(entry.contentRect.height) + 'px')
+  if (atlas) render()
+}).observe($('#bottom'))
+
+function showPlace(point) {
+  if (dialog.open) dialog.close()
+  if (!selected) savedView = { center: center.slice(), follow, scale }
+  selected = point
+  follow = false
+  center = [point.x, point.y]
+  scale = { country: 0.007, city: 0.085, road: 0.17, junction: 0.25 }[point.kind] ?? 0.42
+  const info = [categoryName(point.kind), point.info, point.title]
+  $('#place-name').textContent = point.name
+  $('#place-info').textContent = info.filter(Boolean).join(' · ')
+  render()
 }
-const stops = []
+
+function dismissPlace() {
+  if (!selected) return
+  center = savedView.center
+  follow = savedView.follow
+  scale = savedView.scale
+  selected = savedView = null
+  render()
+}
+$('#dismiss').onclick = dismissPlace
+
+function paintLabels(screen, radius) {
+  const blocked = []
+  for (const selector of ['#top', '#bottom', 'aside']) {
+    const { left, top, right, bottom } = $(selector).getBoundingClientRect()
+    blocked.push([left, top, right, bottom])
+  }
+  function reserve(p, r) {
+    const [u, v] = screen(p)
+    blocked.push([u - r, v - r, u + r, v + r])
+  }
+  if (fix) reserve(fix, 32)
+  else if (!selected) reserve(center, 10)
+  for (const { points: track } of gameRoute.parts) {
+    // Protect the blue route from text and icons. Reject off-screen spans before
+    // sampling so a long trip does not populate the label grid for the whole map.
+    let [x, y] = screen(track[0]), lastX = -20, lastY = -20
+    for (let i = 1; i < track.length; i++) {
+      const [u, v] = screen(track[i])
+      if (Math.min(x, u) <= innerWidth && Math.max(x, u) >= 0 &&
+          Math.min(y, v) <= innerHeight && Math.max(y, v) >= 0) {
+        const steps = Math.ceil(Math.hypot(u - x, v - y) / 10)
+        for (let j = 0; j < steps; j++) {
+          const a = x + (u - x) * j / steps, b = y + (v - y) * j / steps
+          if (a < 0 || a > innerWidth || b < 0 || b > innerHeight) continue
+          if (Math.abs(a - lastX) < 5 && Math.abs(b - lastY) < 5) continue
+          blocked.push([a - 5, b - 5, a + 5, b + 5])
+          lastX = a
+          lastY = b
+        }
+      }
+      x = u
+      y = v
+    }
+  }
+  atlas.paint(ctx, screen, scale, center, radius, selected, blocked)
+}
+
 let rows,
   cities,
-  version,
   center,
-  home,
   fix = null,
   online = false,
   follow = true,
   rotate = true,
-  scale = 0.047,
+  scale = browseScale,
   angle = 0
-let goal = null,
-  active = false,
-  track = [],
-  progress = [],
-  hints = [],
-  cursor = 0,
-  travel = 0,
-  total = 0,
-  lastPlan = 0
-let notice = '',
-  msgTimer,
-  scheduled = false,
-  previewOrigin = null
+let msgTimer, scheduled = false
 function toast(t) {
   $('#message').textContent = t
   $('#message').hidden = false
@@ -277,10 +238,13 @@ function bounds(points) {
   }
   return { l, r, t, bottom: b }
 }
-function addLine(a, b, major, pts, road) {
+function addLine(a, b, major, pts, road, directed = false) {
   const line = { a, b, major, pts, road, ...bounds(pts) }
-  paths.set(key(a, b), line)
-  paths.set(key(b, a), line)
+  const id = key(a, b)
+  // All branches belong on the base map. Two distinct paths with the same
+  // directed UIDs cannot be distinguished by a GPS node pair alone.
+  paths.set(id, directed && paths.has(id) ? null : line)
+  if (!directed) paths.set(key(b, a), line)
   segments.push(line)
   for (let x = Math.floor(line.l / 1000); x <= Math.floor(line.r / 1000); x++)
     for (let y = Math.floor(line.t / 1000); y <= Math.floor(line.bottom / 1000); y++) {
@@ -298,11 +262,11 @@ function nearby([x, y], radius) {
   return set
 }
 function prepare(extra) {
-  for (const [id, icons] of extra.stops) {
-    const types = icons.map((icon) => stopKinds[icon]).filter(Boolean)
-    if (types.length) stops.push([types.join(' · '), rows[id][0], rows[id][1], '', id])
-  }
-  for (const kind of Object.values(stopKinds)) {
+  gameRoute = new GameRoute(rows, paths, turns, ferries)
+  atlas = new AtlasLabels(extra, cities, rows)
+  for (const kind of ['地标', '观景点', '货场', '加油站', '停车区', '维修站', '车库', '经销商',
+    '招聘中心', '渡口', '列车站', '收费站', '称重站', '道路编号', '互通标牌', '国家']) {
+    if (!atlas.points.some((p) => p.search.includes(kind))) continue
     const button = document.createElement('button')
     button.textContent = kind
     button.onclick = () => {
@@ -319,177 +283,41 @@ function prepare(extra) {
       majorNodes.add(b)
     }
   }
-  for (const [a, b, degrees, count, mask] of extra.turns) turns.set(key(a, b), { degrees, count, mask })
+  for (const [a, b, degrees, count, mask] of extra.turns) {
+    const id = key(a, b)
+    // Ambiguous junction metadata cannot confirm a maneuver or lane choice.
+    turns.set(id, turns.has(id) ? null : { degrees, count, mask })
+  }
   for (const [a, b] of extra.ferries) ferries.add(key(a, b))
   for (const [kind, ...pts] of extra.areas) polygons.push({ kind, pts, ...bounds(pts) })
+  for (const curve of extra.curves) {
+    const [a, b] = curve, start = rows[a]
+    const pts = [start]
+    for (let j = 2; j < curve.length; j += 2)
+      pts.push([start[0] + curve[j] / 10, start[1] + curve[j + 1] / 10])
+    pts.push(rows[b])
+    addLine(a, b, Number(majorNodes.has(a) && majorNodes.has(b)), pts, false, true)
+  }
   rows.forEach((a, i) => {
-    a.id = i
     for (const links of [a[3], a[4]])
       for (let j = 0; j < links.length; j += 2) {
         const n = links[j] >> 1,
           b = rows[n],
           id = key(i, n)
         if (paths.has(id) || ferries.has(id) || dist(a, b) > 2500) continue
-        addLine(i, n, Number(majorNodes.has(i) && majorNodes.has(n)), [a, b], false)
+        // A short facility link can run opposite a recorded prefab branch.
+        addLine(i, n, Number(majorNodes.has(i) && majorNodes.has(n)), [a, b], false, paths.has(key(n, i)))
       }
   })
 }
 function project(p, a, b) {
   const dx = b[0] - a[0],
     dy = b[1] - a[1]
-  const f = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy || 1)))
+  const f = ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)
+  // A clamped endpoint could place a truck in an unknown gap on the next road.
+  if (!(f >= 0 && f <= 1)) return null
   const foot = [a[0] + f * dx, a[1] + f * dy]
   return { foot, d: dist(p, foot), f, alignment: Math.cos(Math.atan2(dx, -dy) - p[2]) }
-}
-function destinationState(a, b) {
-  for (const edges of [rows[a][3], rows[a][4]])
-    for (let j = 0; j < edges.length; j += 2) if (edges[j] >> 1 === b) return edges[j]
-  return null
-}
-function match(p) {
-  let score = 42,
-    best = null
-  for (const line of nearby(p, 55)) {
-    if (!line.road) continue
-    const pts = line.pts
-    for (let i = 1; i < pts.length; i++) {
-      const { foot, d, alignment } = project(p, pts[i - 1], pts[i])
-      const rank = d + 18 * (1 - Math.abs(alignment))
-      if (rank >= score || Math.abs(alignment) < 0.6) continue
-      const [a, b] = alignment > 0 ? [line.a, line.b] : [line.b, line.a]
-      const seed = destinationState(a, b)
-      if (seed == null) continue
-      score = rank
-      best = { seed, b, prefix: [foot, ...(alignment > 0 ? pts.slice(i, -1) : pts.slice(1, i).reverse())] }
-    }
-  }
-  return best
-}
-
-function resetPath() {
-  track = []
-  progress = []
-  hints = []
-  cursor = travel = total = 0
-}
-function plan() {
-  resetPath()
-  lastPlan = Date.now()
-  const start = fix || previewOrigin || center,
-    target = goal.slice(1, 3)
-  const matched = fix && match(fix)
-  // Service areas and dropped pins must never fall back to a different destination.
-  const exact = goal[4] != null
-  const nodes = route(
-    matched?.b ?? nearest(start, fix ? 65 : 1800),
-    exact ? goal[4] : nearest(target, 1800),
-    fix?.[2],
-    exact ? null : target,
-    matched?.seed,
-  )
-  notice = nodes.length ? '' : '附近无可用路线'
-  if (!nodes.length) return
-  function add(p) {
-    if (track.length) total += dist(track.at(-1), p)
-    track.push(p)
-    progress.push(total)
-  }
-  if (matched) matched.prefix.forEach(add)
-  add(nodes[0])
-  for (let i = 1; i < nodes.length; i++) {
-    const a = nodes[i - 1].id,
-      b = nodes[i].id,
-      id = key(a, b),
-      turn = turns.get(id)
-    if (ferries.has(id)) hints.push({ d: total, ferry: true })
-    if (turn && (turn.count || Math.abs(turn.degrees) >= 12)) hints.push({ ...turn, d: total })
-    const line = paths.get(id)
-    if (line?.pts.length > 2) {
-      const inner = line.pts.slice(1, -1)
-      if (line.a !== a) inner.reverse()
-      inner.forEach(add)
-    }
-    add(nodes[i])
-  }
-}
-function overview() {
-  if (!track.length) return
-  follow = false
-  const { l, r, t, bottom: b } = bounds(track),
-    wide = innerHeight <= 550 && innerWidth > innerHeight
-  const left = wide ? Math.min(330, innerWidth * 0.47) + 52 : 42,
-    right = 92
-  const top = wide ? 32 : active ? 190 : 100,
-    bottom = wide ? 32 : 210
-  const w = Math.max(70, innerWidth - left - right),
-    h = Math.max(90, innerHeight - top - bottom)
-  scale = Math.max(0.001, Math.min(0.55, w / (r - l + 1), h / (b - t + 1)))
-  center = [(l + r) / 2 + (right - left) / 2 / scale, (t + b) / 2 + (bottom - top) / 2 / scale]
-  render()
-}
-function selectGoal(city) {
-  dialog.close()
-  if (!fix && !goal) previewOrigin = center.slice()
-  goal = city
-  active = false
-  plan()
-  if (track.length) overview()
-  else toast(notice)
-  render()
-}
-function endRoute() {
-  active = false
-  goal = null
-  previewOrigin = null
-  resetPath()
-  notice = ''
-  follow = true
-  scale = fix ? 0.82 : 0.047
-  if (!fix) center = home.slice()
-  render()
-}
-function begin() {
-  if (!fix || !goal) return
-  plan()
-  if (!track.length) {
-    toast(notice)
-    render()
-    return
-  }
-  active = true
-  follow = true
-  rotate = true
-  scale = 0.84
-  advance()
-  render()
-}
-function advance() {
-  if (!active || !fix) return
-  if (track.length && dist(fix, track.at(-1)) < 30 && total - travel < 120) {
-    endRoute()
-    toast('已到达目的地附近')
-    return
-  }
-  let best = Infinity,
-    index = cursor,
-    along = travel
-  for (let i = cursor; i < track.length - 1 && progress[i] < travel + 140; i++) {
-    const { d, alignment, f } = project(fix, track[i], track[i + 1])
-    const score = d + ((fix[3] || 0) > 6 ? 12 * (1 - alignment) : 0)
-    if (score < best) {
-      best = score
-      index = i
-      along = progress[i] + f * (progress[i + 1] - progress[i])
-    }
-  }
-  if (best > 48) {
-    resetPath()
-    if (Date.now() - lastPlan > 2200) plan()
-    else if (!notice) notice = '偏离路线，重新规划中'
-  } else {
-    cursor = index
-    travel = along
-  }
 }
 const arrows = {
   straight: 'M24 43V6M10 20 24 6 38 20',
@@ -498,13 +326,24 @@ const arrows = {
   slight: 'M11 43V30L35 6M17 6H35V24',
   bear: 'M37 43V30L13 6M31 6H13V24',
   uturn: 'M36 43V18A12 12 0 0 0 12 18V33M3 24 12 33 21 24',
-  finish: 'M9 43V6M9 8H40L32 17 40 26H9',
 }
-function guidance() {
-  const hint = hints.find((h) => h.d >= travel - 2)
-  const d = Math.max(0, (hint?.d ?? total) - travel),
-    deg = hint?.degrees || 0
-  let [action, icon] =
+function guidance(active) {
+  const hint = active && gameRoute.hint, lanes = $('#lanes')
+  $('#guide').hidden = !hint
+  lanes.hidden = !hint || !hint.count || hint.d >= 450 || hint.d <= 3
+  if (lanes.hidden && lanes.dataset.key) {
+    delete lanes.dataset.key
+    lanes.removeAttribute('aria-label')
+    lanes.replaceChildren()
+  }
+  if (!hint) {
+    $('#maneuver').removeAttribute('d')
+    $('#guide').removeAttribute('aria-label')
+    $('#instruction').textContent = $('#turn-distance').textContent = $('#turn-unit').textContent = ''
+    return
+  }
+  const { d, degrees: deg } = hint
+  const [action, icon] =
     Math.abs(deg) >= 155
       ? ['掉头', 'uturn']
       : deg >= 42
@@ -512,79 +351,81 @@ function guidance() {
         : deg <= -42
           ? ['左转', 'left']
           : deg >= 12
-            ? ['向右前方行驶', 'slight']
+            ? ['向右前方', 'slight']
             : deg <= -12
-              ? ['向左前方行驶', 'bear']
+              ? ['向左前方', 'bear']
               : ['直行', 'straight']
-  if (!hint) [action, icon] = ['到达目的地附近', 'finish']
-  if (hint?.ferry) [action, icon] = ['前往渡口', 'finish']
-  if (!track.length) [action, icon] = [notice, 'straight']
   $('#maneuver').setAttribute('d', arrows[icon])
-  $('#instruction').textContent = track.length ? metric(d) + '后' : action
-  $('#approach').textContent = track.length ? action + ' · 前往' + goal[0] : '等待可用路线'
-  const lanes = $('#lanes')
-  const show = hint?.count > 0 && d < 450 && d > 3
-  lanes.hidden = !show
-  if (show) {
-    const signature = hint.d + ':' + hint.count + ':' + hint.mask + ':' + icon
-    if (lanes.dataset.key === signature) return
-    lanes.dataset.key = signature
-    const label = document.createElement('span')
-    label.textContent = '推荐车道'
-    lanes.replaceChildren(label)
-    for (let i = 0; i < hint.count; i++) {
-      const box = document.createElement('b')
-      if (hint.mask & (1 << i)) {
-        box.className = 'on'
-        box.textContent = { left: '↰', right: '↱', slight: '↗', bear: '↖', uturn: '↶' }[icon] || '↑'
-      } else box.textContent = '·'
-      lanes.append(box)
+  $('#instruction').textContent = action
+  const [amount, unit] = metric(d).split(' ')
+  $('#approach').hidden = d <= 3
+  $('#turn-distance').textContent = amount
+  $('#turn-unit').textContent = unit + '后'
+  $('#guide').setAttribute('aria-label', '预计' + (d > 3 ? amount + unit + '后' : '') + action)
+  if (lanes.hidden) return
+  const signature = hint.count + ':' + hint.mask + ':' + icon
+  if (lanes.dataset.key === signature) return
+  lanes.dataset.key = signature
+  lanes.replaceChildren()
+  const recommended = []
+  for (let i = 0; i < hint.count; i++) {
+    const lane = document.createElement('span')
+    if (hint.mask & (1 << i)) {
+      recommended.push(i + 1)
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+      svg.setAttribute('viewBox', '0 0 48 48')
+      const path = document.createElementNS(svg.namespaceURI, 'path')
+      path.setAttribute('d', arrows[icon])
+      svg.append(path)
+      lane.append(svg)
     }
+    lanes.append(lane)
   }
+  lanes.setAttribute('aria-label', '建议从左数第 ' + recommended.join('、') + ' 车道')
 }
+
+function tripDuration(seconds) {
+  if (!(seconds > 0)) return ''
+  const minutes = Math.ceil(seconds / 60)
+  const hours = Math.floor(minutes / 60)
+  return (hours ? hours + '小时' : '') + (minutes % 60 ? minutes % 60 + '分' : '')
+}
+
 function ui() {
-  $('#search').hidden = active
-  $('#guide').hidden = !active
-  $('#query').textContent = goal ? goal[0] + ' · 更换' : '搜索目的城市或服务区'
-  document.body.classList.toggle('route', !!goal)
-  $('#overview').hidden = !track.length
-  $('#actions').hidden = !goal
-  $('#end').textContent = active ? '结束导航' : '取消'
-  $('#go').disabled = !fix || !track.length
-  $('#go').textContent = active
-    ? follow
-      ? '路线全览'
-      : '继续跟随'
-    : !fix
-      ? '等待游戏定位'
-      : !track.length
-        ? '无可用路线'
-        : '开始导航'
+  const active = !selected && gameRoute.live
+  gameRoute.paintTrace(active)
+  guidance(active)
+  const banner = !$('#guide').hidden || !$('#game-shape').hidden
+  $('#game-panel').hidden = !banner
+  $('#top').classList.toggle('compact', active)
+  $('#top').classList.toggle('banner', banner)
+  $('#place').hidden = !selected
+  $('footer').hidden = !!selected
   $('#speed').textContent = fix?.[3] ?? '—'
   $('#limit').textContent = fix?.[4] ?? '—'
   $('#limit').classList.toggle('unknown', !fix?.[4])
-  $('#status').classList.toggle('live', !!fix)
-  $('#title').textContent = goal
-    ? notice || (active ? '剩余 ' : '全程 ') + metric(Math.max(0, total - travel))
-    : fix
-      ? '自由驾驶'
-      : online
-        ? '地图浏览'
-        : '连接已中断'
-  $('#status').textContent = !online
-    ? '定位未知 · 正在重新连接'
-    : !fix
-      ? goal
-        ? '路线预览 · 定位未知'
-        : '定位未知 · 地图中心为起点'
-      : goal
-        ? active
-          ? '独立导航 · 路口提示为推算'
-          : '游戏定位 · 独立规划'
-        : '已定位 · 欧卡 ' + version
-  $('#cross').hidden = !!fix || !!goal
-  if (active) guidance()
+  const data = gameRoute.data, job = data?.job
+  const duration = active ? tripDuration(data.seconds) : ''
+  const distance = active && data.distance > 0 ? metric(data.distance) : ''
+  $('#duration').textContent = duration
+  $('#distance').textContent = distance
+  $('#trip').hidden = !duration && !distance
+  const issue = !online ? '连接已中断' : !fix ? '定位不可用' :
+    !data ? '插件需更新' : gameRoute.issue()
+  const status = $('#status')
+  if (status.textContent !== issue) status.textContent = issue
+  status.hidden = !issue
+  const pickup = job?.loaded === false
+  const phase = pickup ? '取货' : job?.loaded ? '送货' : '任务'
+  const city = pickup ? job?.sourceCity || job?.sourceCityId : job?.city || job?.cityId
+  const company = pickup ? job?.sourceCompany : job?.company
+  $('#job').hidden = !job || !!issue
+  $('#job').textContent = job ? [phase, city, company].filter(Boolean).join(' · ') : ''
+  $('.details').hidden = $('#trip').hidden && $('#job').hidden && status.hidden
+  $('footer').classList.toggle('speed-only', $('.details').hidden)
+  $('#cross').hidden = !!fix || !!selected
 }
+
 function render() {
   if (scheduled || !center) return
   scheduled = true
@@ -596,9 +437,16 @@ function render() {
 }
 function origin() {
   const wide = innerHeight <= 550 && innerWidth > innerHeight
+  if (!wide && follow && fix && gameRoute.live) {
+    const top = $('#top').getBoundingClientRect().bottom
+    const bottom = $('#bottom').getBoundingClientRect().top
+    // Keep the vehicle steady as the turn and lane panels appear or disappear.
+    const margin = Math.min(60, (bottom - top) / 2)
+    return [innerWidth / 2, Math.min(bottom - margin, Math.max(top + margin, innerHeight * 0.6))]
+  }
   return [
-    follow && wide && fix ? innerWidth * 0.67 : innerWidth / 2,
-    follow && active && !wide ? innerHeight * 0.59 : innerHeight / 2,
+    wide && (selected || (follow && fix)) ? innerWidth * 0.67 : innerWidth / 2,
+    innerHeight / 2,
   ]
 }
 function draw() {
@@ -621,6 +469,8 @@ function draw() {
     ) || 100000
   $('#scale').style.width = unit * scale + 'px'
   $('#scale').textContent = metric(unit)
+  const area = scale >= 0.025 && atlas.district(...center)
+  $('#vicinity').textContent = area ? [area.city, area.country].filter(Boolean).join(' · ') : ''
   const [ox, oy] = origin(),
     co = Math.cos(angle),
     sn = Math.sin(angle)
@@ -659,114 +509,43 @@ function draw() {
       ctx.fillStyle = ['#e0e4e8', '#eef0ef', '#d9e2e6', '#c7e5c7'][poly.kind] || '#dfe6e8'
       ctx.fill()
     }
+  atlas.buildings(ctx, center, radius, scale)
   const groups = [[], []]
   for (const segment of nearby(center, radius)) {
     if (visible(segment)) groups[segment.major].push(segment)
   }
   for (const [level, group] of groups.entries()) {
-    const width = Math.min(level ? 24 : 16, (level ? 2.8 : 1.4) + scale * (level ? 16 : 9))
+    const base = (level ? 2.8 : 1.4) * Math.min(1, scale * 120)
+    const width = Math.min(level ? 24 : 16, base + scale * (level ? 16 : 9))
     ctx.beginPath()
     for (const seg of group) {
-      if (scale < 0.025) {
+      if (scale < 0.025 && seg.road) {
         const a = rows[seg.a],
           b = rows[seg.b]
         ctx.moveTo(a[0], a[1])
         ctx.lineTo(b[0], b[1])
       } else line(seg.pts)
     }
-    ink(level ? '#e2c485' : '#cad5d6', width + 1.5)
+    ink(level ? '#e2c485' : '#cad5d6', width + Math.min(1.5, scale * 150))
     ink(level ? '#ffe3a0' : '#ffffff', width)
   }
-  if (track.length > 1) {
+  if (gameRoute.parts.length) {
     ctx.beginPath()
-    line(track)
+    // line() always starts with moveTo, including after null or unmatched nodes.
+    for (const part of gameRoute.parts) line(part.points)
     ink('#ffffff', 11)
-    ink(active ? '#a2b6c5' : '#194fae', 8)
-    if (active) {
-      const a = track[cursor],
-        b = track[cursor + 1]
+    ink('#0054c8', 9)
+    ink('#2497ff', 5)
+    const passed = gameRoute.position
+    if (passed) {
       ctx.beginPath()
-      if (b) {
-        const f = (travel - progress[cursor]) / (progress[cursor + 1] - progress[cursor] || 1)
-        ctx.moveTo(a[0] + f * (b[0] - a[0]), a[1] + f * (b[1] - a[1]))
-        for (let i = cursor + 1; i < track.length; i++) ctx.lineTo(track[i][0], track[i][1])
-      }
-      ink('#0054c8', 9)
+      line(passed.part.points.slice(0, passed.i + 1))
+      ctx.lineTo(...passed.foot)
+      ink('#a2b6c5', 9)
     }
-    ink(active ? '#2497ff' : '#388cff', 5)
   }
   ctx.restore()
-  const labels = []
-  if (scale > 0.13)
-    for (const [name, x, y] of stops) {
-      const [u, v] = screen([x, y])
-      if (u < 0 || u > w || v < 0 || v > h || labels.some(([a, b]) => Math.hypot(u - a, v - b) < 28))
-        continue
-      if (fix && dist([u, v], screen(fix)) < 36) continue
-      labels.push([u, v])
-      ctx.save()
-      ctx.translate(u, v)
-      ctx.fillStyle = name.includes('加油') ? '#137d82' : '#537bb5'
-      ctx.beginPath()
-      ctx.arc(0, 0, 11, 0, Math.PI * 2)
-      ctx.fill()
-      ctx.fillStyle = 'white'
-      ctx.font = 'bold 12px system-ui'
-      ctx.textAlign = 'center'
-      ctx.fillText(name.includes('加油') ? '油' : name.includes('停车') ? 'P' : name[0], 0, 4)
-      ctx.restore()
-    }
-  for (const [name, x, y] of cities) {
-    const [u, v] = screen([x, y])
-    if (
-      u < 15 ||
-      u > w - 15 ||
-      v < 0 ||
-      v > h ||
-      labels.some(([a, b]) => Math.abs(u - a) < 85 && Math.abs(v - b) < 40)
-    )
-      continue
-    if (fix && dist([u, v], screen(fix)) < 35) continue
-    labels.push([u, v])
-    ctx.save()
-    ctx.translate(u, v)
-    ctx.font = 'bold 14px system-ui'
-    ctx.textAlign = 'center'
-    ctx.lineWidth = 4
-    ctx.lineJoin = 'round'
-    ctx.strokeStyle = 'white'
-    ctx.strokeText(name, 0, -12)
-    ctx.fillStyle = '#465d69'
-    ctx.fillText(name, 0, -12)
-    ctx.beginPath()
-    ctx.arc(0, 0, 3, 0, 7)
-    ctx.fill()
-    ctx.restore()
-  }
-  if (track.length) {
-    for (const [p, color, label] of [
-      [track[0], '#00997a', '起'],
-      [track.at(-1), '#eb4e45', '终'],
-    ]) {
-      if (fix && label === '起') continue
-      ctx.save()
-      ctx.translate(...screen(p))
-      ctx.fillStyle = color
-      ctx.beginPath()
-      ctx.arc(0, -16, 13, 0.85, Math.PI - 0.85, true)
-      ctx.lineTo(0, 1)
-      ctx.closePath()
-      ctx.lineWidth = 2
-      ctx.strokeStyle = '#fff'
-      ctx.stroke()
-      ctx.fill()
-      ctx.font = 'bold 13px system-ui'
-      ctx.textAlign = 'center'
-      ctx.fillStyle = '#fff'
-      ctx.fillText(label, 0, -11)
-      ctx.restore()
-    }
-  }
+  paintLabels(screen, radius)
   if (fix) {
     ctx.save()
     ctx.translate(...screen(fix))
@@ -791,67 +570,77 @@ function draw() {
   }
 }
 function update(value, connected) {
+  if (!connected || !Array.isArray(value) || value.length < 3 ||
+      !value.slice(0, 3).every(Number.isFinite)) value = null
   const changed = !!fix !== !!value || online !== connected
-  if (fix && !value) {
-    active = false
-    resetPath()
-    notice = ''
-    if (goal) notice = '定位中断，等待恢复'
-  }
   online = connected
   fix = value
-  if (changed && fix) {
-    if (goal) {
-      plan()
-      overview()
-    } else if (follow) scale = 0.78
-  }
-  if (active) advance()
-  if (changed || fix || active) render()
+  gameRoute.receive(fix?.[5], fix)
+  if (changed && fix && !selected && follow) scale = 0.78
+  if (changed || fix) render()
   else ui()
 }
+let pollId = 0
 async function poll() {
-  let value
+  const id = ++pollId, sent = Date.now()
   try {
-    value = await request('/fix', 800)
+    const value = await request('/fix', 800)
+    if (id !== pollId) return
+    if (Date.now() - sent > 1000) throw Error('stale fix')
+    update(value, true)
   } catch {
+    if (id !== pollId) return
     update(null, false)
-    setTimeout(poll, 1400)
-    return
   }
-  update(value, true)
-  setTimeout(poll, fix ? 100 : 500)
+  setTimeout(poll, !online ? 1400 : fix ? 100 : 500)
 }
 function results() {
-  const normalize = (s) =>
-    s
-      .toLowerCase()
-      .normalize('NFD')
-      .replace(/[\u0300-\u036f]/g, '')
-  const query = normalize($('input').value.trim())
-  const matches =
-    query === '服务区'
-      ? [...stops]
-      : (query ? cities.concat(stops) : cities).filter((c) => normalize(c[0] + ' ' + c[3]).includes(query))
-  matches.sort((a, b) => dist(a.slice(1), fix || center) - dist(b.slice(1), fix || center))
+  const query = normalized($('input').value)
+  const source = fix || center
+  const category = Object.values(categories).some(([term]) => term === query)
+  const matches = []
+  for (const point of atlas.points) {
+    if (!query ? point.kind !== 'city' : !point.search.includes(query)) continue
+    const names = [normalized(point.name), normalized(point.title)]
+    const exact = names.includes(query) || names[0].startsWith(query + ' ·')
+    const rank = !query || category || exact ? 0 : names.some((s) => s.includes(query)) ? 1 : 2
+    matches.push({ point, rank, distance: dist([point.x, point.y], source) })
+  }
+  matches.sort((a, b) => a.rank - b.rank || a.distance - b.distance)
   $('#caption').textContent = !matches.length
     ? '未找到地点'
-    : matches.length > 100
-      ? '最近 100 个地点 · 按直线距离排序'
-      : query
-        ? matches.length + ' 个结果'
-        : '附近城市 · 按直线距离排序'
-  $('#results').replaceChildren()
-  for (const city of matches.slice(0, 100)) {
-    const option = document.createElement('button'),
-      name = document.createElement('small')
-    option.textContent = city[0]
-    name.textContent = city[3] || '直线 ' + metric(dist(city.slice(1), fix || center))
-    option.append(name)
-    option.onclick = () => selectGoal(city)
-    $('#results').append(option)
+    : query
+      ? matches.length + ' 个结果' + (matches.length > 100 ? ' · 显示前 100 个' : '')
+      : '附近城市'
+  const list = $('#results')
+  list.replaceChildren()
+  for (const { point, distance } of matches.slice(0, 100)) {
+    const option = document.createElement('button')
+    const body = document.createElement('span')
+    const subtitle = document.createElement('small')
+    const range = document.createElement('small')
+    body.textContent = point.name
+    subtitle.textContent = [categoryName(point.kind), point.info, point.title].filter(Boolean).join(' · ')
+    range.textContent = '直线 ' + metric(distance)
+    body.append(subtitle)
+    const icon = document.createElement('b')
+    icon.className = 'type'
+    const [, color, path] = categories[point.kind]
+    icon.style.backgroundColor = color || '#3678b9'
+    if (path) {
+      const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+      const line = document.createElementNS(svg.namespaceURI, 'path')
+      line.setAttribute('d', path)
+      svg.setAttribute('viewBox', '0 0 24 24')
+      svg.append(line)
+      icon.append(svg)
+    } else icon.textContent = { city: '城', country: '国', road: '路' }[point.kind]
+    icon.setAttribute('aria-hidden', 'true')
+    option.append(icon, body, range)
+    option.onclick = () => showPlace(point)
+    list.append(option)
   }
-  $('#results').scrollTop = 0
+  list.scrollTop = 0
 }
 $('#search').onclick = () => {
   $('input').value = ''
@@ -864,16 +653,15 @@ $('input').onkeydown = (e) => {
   if (e.key === 'Enter' && !e.isComposing) $('#results button')?.click()
 }
 $('#cancel').onclick = () => dialog.close()
-$('#end').onclick = endRoute
-$('#go').onclick = () => {
-  if (active) {
-    if (follow) overview()
-    else locate()
-  } else begin()
+$('#game-shape').onclick = () => {
+  const expanded = $('#game-panel').classList.toggle('expanded')
+  $('#game-shape').setAttribute('aria-expanded', String(expanded))
+  render()
 }
 function locate() {
+  dismissPlace()
   if (!fix) {
-    toast('等待游戏进入前台驾驶')
+    toast('定位不可用')
     return
   }
   follow = true
@@ -891,46 +679,35 @@ $('#compass').onclick = () => {
     toast('当前为正北朝上')
     return
   }
+  dismissPlace()
   rotate = !rotate
   follow = true
   render()
   toast(rotate ? '车头朝上' : '正北朝上')
 }
 $('#locate').onclick = locate
-$('#overview').onclick = overview
 const touches = new Map()
-let hold
+let tap
 canvas.oncontextmenu = (e) => e.preventDefault()
 canvas.onpointerdown = (e) => {
   canvas.setPointerCapture(e.pointerId)
   touches.set(e.pointerId, [e.clientX, e.clientY])
-  clearTimeout(hold)
-  if (active || !center || touches.size !== 1) return
-  const [ox, oy] = origin(),
-    dx = (e.clientX - ox) / scale,
-    dy = (e.clientY - oy) / scale
-  const pos = [
-    center[0] + dx * Math.cos(angle) + dy * Math.sin(angle),
-    center[1] - dx * Math.sin(angle) + dy * Math.cos(angle),
-  ]
-  hold = setTimeout(() => {
-    const id = nearest(pos, Math.min(300, 60 / scale + 100))
-    if (id === -1) {
-      toast('附近没有可选道路')
-      return
-    }
-    selectGoal(['地图选点', rows[id][0], rows[id][1], '', id])
-  }, 600)
+  tap = center && touches.size === 1 ? [e.clientX, e.clientY] : null
 }
 canvas.onpointerup = canvas.onpointercancel = (e) => {
-  clearTimeout(hold)
   touches.delete(e.pointerId)
+  if (tap && e.type === 'pointerup' && dist(tap, [e.clientX, e.clientY]) < 7) {
+    const point = atlas.pick(...tap)
+    if (point) showPlace(point)
+    else dismissPlace()
+  }
+  tap = null
 }
 canvas.onpointermove = (e) => {
   const old = touches.get(e.pointerId),
     p = [e.clientX, e.clientY]
-  if (!old || !center) return
-  clearTimeout(hold)
+  if (!old || !center || (tap && dist(tap, p) < 7)) return
+  tap = null
   touches.set(e.pointerId, p)
   follow = false
   if (touches.size === 2) {
@@ -942,30 +719,24 @@ canvas.onpointermove = (e) => {
   }
 }
 canvas.onwheel = (e) => zoom(e.deltaY < 0 ? 1.2 : 1 / 1.2)
-window.onresize = () => {
-  if (track.length && !follow) overview()
-  else render()
-}
+window.onresize = render
 async function init() {
   let extra
-  ;[version, cities, rows, extra] = await request('/map', 30000)
-  if (!extra) {
-    $('#title').textContent = '请在电脑重建导航地图'
-    $('#status').textContent = '当前地图版本不支持车道提示'
+  ;[, cities, rows, extra] = await request('/map', 30000)
+  if (!extra?.curves?.length) {
+    $('#status').textContent = '地图需更新'
     return
   }
-  for (const c of cities) {
+  cities.forEach((c, i) => {
     c.push(c[0])
-    c[0] = cn[c[0]] || c[0]
-  }
-  home = (cities.find((c) => c[3] === 'Berlin') || cities[0]).slice(1, 3)
-  center = home.slice()
+    c[0] = extra.labels?.cities[i]?.[0] || cn[c[0]] || c[0]
+  })
+  center = (cities.find((c) => c[3] === 'Berlin') || cities[0]).slice(1, 3)
   prepare(extra)
   $('#search').disabled = false
   render()
   poll()
 }
 init().catch(() => {
-  $('#title').textContent = '地图加载失败'
-  $('#status').textContent = '请确认同一局域网并重新扫码'
+  $('#status').textContent = '地图加载失败'
 })

@@ -39,25 +39,31 @@ def verified(path: Path) -> bool:
         return hashlib.file_digest(f, "sha256").hexdigest() == digest
 
 
-def ensure_models(download=False):
-    for name, (digest, size) in NETWORKS.items():
+def ensure_models(download=False, *, report=None, cancelled=None):
+    for index, (name, (digest, size)) in enumerate(NETWORKS.items(), 1):
+        if cancelled and cancelled():
+            raise InterruptedError("已停止准备")
         path = MODELS / name
         if verified(path):
             continue
         if not download:
-            raise RuntimeError(f"模型缺失或校验失败，请运行 setup.cmd 修复 {name}")
+            raise RuntimeError(f"模型缺失或校验失败，请在设置中选择配置游戏以恢复 {name}")
+        if report:
+            report(f"正在下载视觉模型 {index} / {len(NETWORKS)}，请保持联网")
         print("Fetching", name, flush=True)
         MODELS.mkdir(exist_ok=True)
         tmp = None
         try:
             url = OBJECT_URL if name == "ets2.onnx" else ORIGIN + name
-            with urllib.request.urlopen(url, timeout=60) as response:
+            with urllib.request.urlopen(url, timeout=15 if cancelled else 60) as response:
                 if not response.geturl().startswith("https://"):
                     raise ValueError("Unexpected download protocol")
                 with tempfile.NamedTemporaryFile(dir=MODELS, delete=False) as f:
                     tmp = Path(f.name)
                     sha = hashlib.sha256()
                     while chunk := response.read(1024 * 256):
+                        if cancelled and cancelled():
+                            raise InterruptedError("已停止准备")
                         if f.tell() + len(chunk) > size:
                             raise ValueError("Invalid model size")
                         sha.update(chunk)

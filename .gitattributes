@@ -8,3 +8,6 @@
 *.html text eol=lf
 *.json text eol=lf
 *.svg text eol=lf
+*.cs text eol=lf
+*.manifest text eol=lf
+*.ico binary

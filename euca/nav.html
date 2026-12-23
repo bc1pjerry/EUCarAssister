@@ -4,29 +4,41 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#ebf0f3" />
-    <title>欧卡导航 · EUCarAssister</title>
+    <title>欧卡导航 · EuroGo</title>
     <link rel="stylesheet" href="/nav.css" />
+    <script defer src="/navlabels.js"></script>
+    <script defer src="/navsync.js"></script>
     <script defer src="/nav.js"></script>
   </head>
   <body>
     <canvas aria-label="欧洲卡车模拟 2 路网地图"></canvas>
     <main>
       <div id="top">
-        <button id="search" class="panel" disabled>
+        <button id="search" class="panel" aria-label="搜索地点" disabled>
           <svg viewBox="0 0 24 24">
             <circle cx="10" cy="10" r="7" />
             <path d="m15 15 6 6" />
           </svg>
-          <span id="query">搜索目的城市或服务区</span><span class="tag">ETS2</span>
+          <span id="query">搜索地点</span>
         </button>
-        <section id="guide" class="panel" hidden>
-          <svg viewBox="0 0 48 48"><path id="maneuver" /></svg>
-          <div>
-            <strong id="instruction"></strong>
-            <div id="approach"></div>
+        <section id="game-panel" class="panel" hidden>
+          <div id="guide" hidden>
+            <svg viewBox="0 0 48 48" aria-hidden="true"><path id="maneuver" /></svg>
+            <div id="turn">
+              <span id="approach"><b id="turn-distance"></b><span id="turn-unit"></span></span>
+              <strong id="instruction"></strong>
+            </div>
           </div>
-          <div id="lanes" hidden></div>
+          <button id="game-shape" aria-label="放大或收起近段识别示意" aria-expanded="false" hidden>
+            <svg viewBox="-50 -70 100 86" aria-label="游戏中识别的前方路线示意">
+              <polyline id="game-path" stroke-linecap="round" stroke-linejoin="round"/>
+              <path d="M0 -10L9 10 0 6 -9 10Z"/>
+            </svg>
+            <span>前方示意</span>
+            <svg class="expand" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
         </section>
+        <div id="lanes" role="img" hidden></div>
       </div>
       <aside>
         <button id="compass" aria-label="切换正北或车头朝上">
@@ -38,7 +50,6 @@
         <div class="zoom panel">
           <button id="plus" aria-label="放大">＋</button><button id="minus" aria-label="缩小">−</button>
         </div>
-        <button id="overview" hidden>全览</button>
         <button id="locate" aria-label="回到车位">
           <svg viewBox="0 0 24 24">
             <circle cx="12" cy="12" r="8" />
@@ -48,19 +59,24 @@
         </button>
       </aside>
       <div id="bottom">
-        <div class="mapkey"><span id="scale"></span><span>游戏世界距离</span></div>
+        <div class="mapkey"><span id="scale"></span><span id="vicinity"></span></div>
+        <section id="place" class="panel" hidden>
+          <button id="dismiss" aria-label="关闭地点详情">×</button>
+          <strong id="place-name"></strong>
+          <div id="place-info"></div>
+        </section>
         <footer class="panel">
           <div class="summary">
             <div class="readout"><strong id="speed">—</strong><small>km/h</small></div>
-            <span id="limit" aria-label="游戏限速">—</span>
+            <span id="limit" aria-label="限速">—</span>
             <div class="details">
-              <strong id="title">正在读取地图…</strong>
-              <div id="status">连接车载 SR</div>
+              <div id="trip" hidden>
+                <strong id="duration" aria-label="剩余时间"></strong>
+                <span id="distance" aria-label="剩余距离"></span>
+              </div>
+              <div id="job" hidden></div>
+              <div id="status" role="status">地图加载中…</div>
             </div>
-          </div>
-          <div id="actions" hidden>
-            <button id="end">取消</button>
-            <button id="go">开始导航</button>
           </div>
         </footer>
       </div>
@@ -71,8 +87,8 @@
       <div class="field">
         <input
           type="search"
-          placeholder="城市、加油站、维修站…"
-          aria-label="搜索目的城市"
+          placeholder="搜索地点或道路编号"
+          aria-label="搜索地点"
           autocomplete="off"
         /><button id="cancel">取消</button>
       </div>
