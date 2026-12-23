@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#ebf0f3" />
+    <title>欧卡导航 · EUCarAssister</title>
+    <link rel="stylesheet" href="/nav.css" />
+    <script defer src="/nav.js"></script>
+  </head>
+  <body>
+    <canvas aria-label="欧洲卡车模拟 2 路网地图"></canvas>
+    <main>
+      <div id="top">
+        <button id="search" class="panel" disabled>
+          <svg viewBox="0 0 24 24">
+            <circle cx="10" cy="10" r="7" />
+            <path d="m15 15 6 6" />
+          </svg>
+          <span id="query">搜索目的城市或服务区</span><span class="tag">ETS2</span>
+        </button>
+        <section id="guide" class="panel" hidden>
+          <svg viewBox="0 0 48 48"><path id="maneuver" /></svg>
+          <div>
+            <strong id="instruction"></strong>
+            <div id="approach"></div>
+          </div>
+          <div id="lanes" hidden></div>
+        </section>
+      </div>
+      <aside>
+        <button id="compass" aria-label="切换正北或车头朝上">
+          <svg viewBox="0 0 28 28">
+            <path d="M14 1 21 15 14 12 7 15Z" fill="#ee504a" />
+            <path d="M14 27 21 15 14 18 7 15Z" fill="#47617c" />
+          </svg>
+        </button>
+        <div class="zoom panel">
+          <button id="plus" aria-label="放大">＋</button><button id="minus" aria-label="缩小">−</button>
+        </div>
+        <button id="overview" hidden>全览</button>
+        <button id="locate" aria-label="回到车位">
+          <svg viewBox="0 0 24 24">
+            <circle cx="12" cy="12" r="8" />
+            <circle cx="12" cy="12" r="3" fill="currentColor" />
+            <path d="M12 1v3m11 8h-3m-8 8v3M1 12h3" />
+          </svg>
+        </button>
+      </aside>
+      <div id="bottom">
+        <div class="mapkey"><span id="scale"></span><span>游戏世界距离</span></div>
+        <footer class="panel">
+          <div class="summary">
+            <div class="readout"><strong id="speed">—</strong><small>km/h</small></div>
+            <span id="limit" aria-label="游戏限速">—</span>
+            <div class="details">
+              <strong id="title">正在读取地图…</strong>
+              <div id="status">连接车载 SR</div>
+            </div>
+          </div>
+          <div id="actions" hidden>
+            <button id="end">取消</button>
+            <button id="go">开始导航</button>
+          </div>
+        </footer>
+      </div>
+      <div id="cross" hidden></div>
+      <div id="message" role="status" hidden></div>
+    </main>
+    <dialog>
+      <div class="field">
+        <input
+          type="search"
+          placeholder="城市、加油站、维修站…"
+          aria-label="搜索目的城市"
+          autocomplete="off"
+        /><button id="cancel">取消</button>
+      </div>
+      <div id="filters"></div>
+      <div id="caption"></div>
+      <div id="results"></div>
+    </dialog>
+  </body>
+</html>

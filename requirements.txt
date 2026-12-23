@@ -1,0 +1,5 @@
+numpy==2.4.6
+onnxruntime-directml==1.24.4
+opencv-python-headless==4.14.0.94
+PySide6-Essentials==6.12.1
+segno==1.6.6
